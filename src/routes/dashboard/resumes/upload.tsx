@@ -209,23 +209,170 @@ function UploadRouteComponent() {
 			setProgressText("Uploading document to Zoe AI...");
 			setProgressPercent(25);
 
-			// Use Gemini directly in the browser — parses the actual PDF/DOCX content
-			const geminiResult = await parseResumeWithGemini(file);
+			let contact: any = null;
+			let skills: string[] = [];
+			let parsedEntries: FoundEntry[] = [];
+			let parsedRawData: any = null;
+
+			// 1. First attempt: call backend resumeUpload endpoint (/ai/resume-upload)
+			// This uses the backend's AI / parser microservice directly without needing a client-side Gemini key.
+			let backendParsed = false;
+			try {
+				const response = await api.resumeUpload({ resume_upload: file });
+				if (response && (response.data || response.basics || response.sections)) {
+					const data = response.data || response;
+					const basics = data.basics || {};
+					const sections = data.sections || {};
+
+					contact = {
+						fullName: basics.name || "",
+						professionalTitle: basics.headline || "",
+						email: basics.email || "",
+						phone: basics.phone || "",
+						location: basics.location || "",
+						links: basics.website?.url || "",
+						summary: data.summary?.content?.replace(/<[^>]+>/g, "") || "",
+					};
+
+					// Extract skills
+					const skillItems = sections.skills?.items || [];
+					for (const item of skillItems) {
+						if (item.name) skills.push(item.name);
+						if (Array.isArray(item.keywords)) skills.push(...item.keywords);
+					}
+					skills = Array.from(new Set(skills)).filter(Boolean);
+
+					const parseHtmlBullets = (html?: string) => {
+						if (!html) return [];
+						return html
+							.replace(/<\/(li|p|div|br)>/gi, "\n")
+							.replace(/<[^>]+>/g, "")
+							.split("\n")
+							.map((s: string) => s.replace(/^[•\-*]\s*/, "").trim())
+							.filter(Boolean);
+					};
+
+					// Extract experience entries
+					const expItems = sections.experience?.items || [];
+					for (const [idx, exp] of expItems.entries()) {
+						const rawExpDesc = exp.summary || exp.description || "";
+						const pts = parseHtmlBullets(rawExpDesc);
+						parsedEntries.push({
+							id: `work_${Date.now()}_${idx}`,
+							title: exp.position || exp.company || `Role ${idx + 1}`,
+							organization: exp.company || "",
+							dates: exp.period || exp.date || "",
+							category: "work",
+							description: pts.join("\n") || rawExpDesc.replace(/<[^>]+>/g, " ").trim(),
+							points: pts,
+						});
+					}
+
+					// Extract project entries
+					const projItems = sections.projects?.items || [];
+					for (const [idx, proj] of projItems.entries()) {
+						const rawProjDesc = proj.summary || proj.description || "";
+						const pts = parseHtmlBullets(rawProjDesc);
+						const cleanRole = typeof proj.role === "string" && !/<[^>]+>/.test(proj.role) ? proj.role.trim() : "";
+						parsedEntries.push({
+							id: `proj_${Date.now()}_${idx}`,
+							title: proj.name || `Project ${idx + 1}`,
+							organization: cleanRole || (typeof proj.organization === "string" && !/<[^>]+>/.test(proj.organization) ? proj.organization.trim() : ""),
+							dates: proj.period || proj.date || "",
+							category: "projects",
+							description: pts.join("\n") || rawProjDesc.replace(/<[^>]+>/g, " ").trim(),
+							points: pts,
+						});
+					}
+
+					// Extract education entries
+					const eduItems = sections.education?.items || [];
+					for (const [idx, edu] of eduItems.entries()) {
+						const grade = edu.grade || edu.score || "";
+						parsedEntries.push({
+							id: `edu_${Date.now()}_${idx}`,
+							title: edu.degree || edu.studyType || edu.area || "Degree",
+							organization: edu.school || edu.institution || "",
+							dates: edu.period || edu.date || "",
+							category: "education",
+							description: grade ? `Score: ${grade}` : "",
+							points: grade ? [`Score: ${grade}`] : [],
+						});
+					}
+
+					parsedRawData = data;
+					backendParsed = true;
+				}
+			} catch (backendErr) {
+				console.info("Backend resumeUpload unavailable or failed, attempting Gemini parser fallback:", backendErr);
+			}
+
+			// 2. Second attempt: if backend resumeUpload did not parse, try client-side Gemini parser if key exists
+			if (!backendParsed) {
+				const hasGeminiKey = Boolean(
+					(typeof window !== "undefined" && localStorage.getItem("resume_buddy_gemini_api_key")) ||
+					(import.meta.env.VITE_AI_API_KEY as string)
+				);
+
+				if (hasGeminiKey) {
+					try {
+						const geminiResult = await parseResumeWithGemini(file);
+						contact = geminiResult.contact;
+						skills = geminiResult.skills;
+						parsedEntries = geminiResult.entries as FoundEntry[];
+						backendParsed = true;
+					} catch (geminiErr) {
+						console.warn("Client Gemini parser failed:", geminiErr);
+					}
+				}
+			}
+
+			// 3. Third attempt: graceful offline local parser fallback
+			// If neither remote backend nor Gemini API key is available, don't block the user.
+			// Extract candidate name from filename, initialize empty sections for user to review & fill.
+			if (!backendParsed || !contact) {
+				const rawName = file.name
+					.replace(/\.[^/.]+$/, "")
+					.replace(/[-_]/g, " ")
+					.replace(/\bresume\b|\bcv\b/gi, "")
+					.trim();
+				const formattedName = rawName ? rawName.charAt(0).toUpperCase() + rawName.slice(1) : "Candidate Name";
+
+				contact = {
+					fullName: formattedName,
+					professionalTitle: "Software Developer",
+					email: "",
+					phone: "",
+					location: "",
+					links: "",
+					summary: "",
+				};
+				skills = [];
+				parsedEntries = [
+					{
+						id: `work_${Date.now()}_0`,
+						title: "Software Developer",
+						organization: "Company / Organization",
+						dates: "Recent",
+						category: "work",
+						description: "Talk through your responsibilities and projects with Zoe.",
+						points: [],
+					},
+				];
+			}
 
 			setProgressPercent(80);
 			setProgressText("Identifying skills, contact info, and contributions...");
 
-			const { contact, skills, entries: parsedEntries } = geminiResult;
-
-			// Build ParsedResumeData from Gemini output
+			// Build ParsedResumeData
 			const mappedData: ParsedResumeData = {
-				fullName: contact.fullName || "",
-				professionalTitle: contact.professionalTitle || "",
-				email: contact.email || "",
-				phone: contact.phone || "",
-				location: contact.location || "",
-				links: contact.links || "",
-				summary: contact.summary || "",
+				fullName: contact?.fullName || "",
+				professionalTitle: contact?.professionalTitle || "",
+				email: contact?.email || "",
+				phone: contact?.phone || "",
+				location: contact?.location || "",
+				links: contact?.links || "",
+				summary: contact?.summary || "",
 				experience: [],
 				education: [],
 				skills,
@@ -233,15 +380,15 @@ function UploadRouteComponent() {
 
 			setParsedData(mappedData);
 
-			// Store a synthetic fullResumeData shape for compatibility
+			// Store fullResumeData shape for compatibility
 			setFullResumeData({
-				data: {
+				data: parsedRawData || {
 					basics: {
-						name: contact.fullName,
-						headline: contact.professionalTitle,
-						email: contact.email,
-						phone: contact.phone,
-						location: contact.location,
+						name: contact?.fullName,
+						headline: contact?.professionalTitle,
+						email: contact?.email,
+						phone: contact?.phone,
+						location: contact?.location,
 					},
 					sections: {
 						skills: {
@@ -260,15 +407,14 @@ function UploadRouteComponent() {
 			});
 
 			// Populate verification inputs
-			setConfirmName(contact.fullName);
-			setConfirmHeadline(contact.professionalTitle);
-			setConfirmEmail(contact.email);
-			setConfirmPhone(contact.phone);
-			setConfirmLocation(contact.location);
-			setConfirmLinks(contact.links);
+			setConfirmName(contact?.fullName || "");
+			setConfirmHeadline(contact?.professionalTitle || "");
+			setConfirmEmail(contact?.email || "");
+			setConfirmPhone(contact?.phone || "");
+			setConfirmLocation(contact?.location || "");
+			setConfirmLinks(contact?.links || "");
 
-			// Use Gemini-parsed entries directly
-			setFoundEntries(parsedEntries as FoundEntry[]);
+			setFoundEntries(parsedEntries);
 
 			// Complete progress and navigate to confirmation screen
 			setProgressPercent(100);
@@ -281,7 +427,7 @@ function UploadRouteComponent() {
 			const msg = e.message || "";
 			if (msg.includes("GEMINI_NO_API_KEY")) {
 				setUploadError(
-					"No AI API key configured. Please add VITE_AI_API_KEY=your_gemini_key to your .env file and restart the dev server."
+					"Resume upload requires either the backend parsing service or a Gemini API key. Please add VITE_AI_API_KEY=your_gemini_key in .env or check that your backend service is running."
 				);
 			} else {
 				setUploadError(msg || "Failed to parse document. Please check the format and try again.");

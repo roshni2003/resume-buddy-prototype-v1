@@ -1,3 +1,5 @@
+import { api } from "@/utils/api";
+
 /**
  * DeepSeek AI Service Client
  * Provides integration with DeepSeek API (deepseek-chat / deepseek-reasoner).
@@ -134,40 +136,32 @@ Rules:
 }
 
 /**
- * Extract distinct items/topics mentioned in user's story to display in "Here's what I heard" checklist
+ * Extract distinct items/topics mentioned in user's story to display in "Here's what I heard" checklist.
+ * Calls the backend endpoint `/api/openapi/ai/story-to-bullet-points` (prompt lives on backend).
  */
 export async function extractTopicsFromStory(
 	experienceTitle: string,
 	organization: string | undefined,
 	storyAnswer: string
 ): Promise<string[]> {
-	const apiKey = getDeepSeekApiKey();
+	try {
+		const res = await api.storyToBulletPoints({
+			story: storyAnswer,
+			role: experienceTitle,
+			company: organization,
+		});
 
-	if (apiKey) {
-		try {
-			const prompt = `The user described their experience as "${experienceTitle}"${organization ? ` at "${organization}"` : ""}:
-"${storyAnswer}"
+		const items = Array.isArray(res?.bullets)
+			? res.bullets
+					.map((line) => String(line).replace(/^[•\-\*\d\.\s]+/, "").trim())
+					.filter((line) => line.length > 0)
+			: [];
 
-Extract 2 to 4 distinct key projects, responsibilities, features, or work items mentioned in their response.
-Each item should be a short phrase (2 to 5 words, e.g. "Responsive dashboard UI", "Authentication flow", "API performance optimization").
-Output ONLY the short items, one per line, with no bullets, numbering, or conversational filler.`;
-
-			const raw = await callDeepSeekChat(prompt, {
-				temperature: 0.3,
-				maxTokens: 200,
-			});
-
-			const items = raw
-				.split("\n")
-				.map((line) => line.replace(/^[•\-\*\d\.\s]+/, "").trim())
-				.filter((line) => line.length > 2 && line.length < 60);
-
-			if (items.length > 0) {
-				return items;
-			}
-		} catch (err) {
-			console.warn("DeepSeek topic extraction error:", err);
+		if (items.length > 0) {
+			return items;
 		}
+	} catch (err) {
+		console.warn("Backend story-to-bullet-points API failed, falling back to local extractor:", err);
 	}
 
 	// Heuristic extraction fallback

@@ -598,9 +598,24 @@ export const api = {
 
 	// 2. GET: /resumes/{id}
 	fetchResume: async (id: string) => {
-		if (isStandaloneMode() || !VITE_AI_BASE_URL_DEV) {
+		// "active-story-draft" or local non-UUID ids are local drafts and should never hit the remote backend
+		const isRemoteId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+		if (isStandaloneMode() || !VITE_AI_BASE_URL_DEV || !isRemoteId || id === "active-story-draft") {
 			const local = localResumeStore.getById(id);
 			if (local) return mapResume(local);
+			if (!isRemoteId) {
+				return mapResume(localResumeStore.getById("sample-resume-v1") || {
+					id,
+					name: "My Resume",
+					slug: id,
+					tags: [],
+					data: defaultResumeData,
+					isPublic: false,
+					isLocked: false,
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				});
+			}
 		}
 		try {
 			const resume = await request<ResumeSummary>(`/resumes/${id}`);
@@ -615,7 +630,8 @@ export const api = {
 
 	// 3. PUT: /resumes/{id}
 	updateResume: async (id: string, data: Partial<Omit<ResumeSummary, "id" | "createdAt" | "updatedAt">>) => {
-		if (isStandaloneMode() || !VITE_AI_BASE_URL_DEV) {
+		const isRemoteId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+		if (isStandaloneMode() || !VITE_AI_BASE_URL_DEV || !isRemoteId || id === "active-story-draft") {
 			const existing = localResumeStore.getById(id);
 			if (existing) {
 				localResumeStore.save({
@@ -675,10 +691,41 @@ export const api = {
 			return localResumeStore.create(data);
 		}
 		try {
-			return await request<{ id: string }>("/resumes", {
+			const res = await request<{ id: string }>("/resumes", {
 				method: "POST",
 				body: JSON.stringify(data),
 			});
+			if (res?.id) {
+				const resumeData = data.data || defaultResumeData;
+				// Persist in local store so local getters immediately find all populated sections
+				localResumeStore.save({
+					id: res.id,
+					name: data.name || "Untitled Resume",
+					slug: data.slug || `resume-${Date.now()}`,
+					tags: data.tags || [],
+					data: resumeData,
+					isPublic: Boolean(data.isPublic),
+					isLocked: false,
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				});
+
+				// Also issue PUT /resumes/{id} with the complete data in case backend POST only created metadata
+				try {
+					await request<void>(`/resumes/${res.id}`, {
+						method: "PUT",
+						body: JSON.stringify({
+							name: data.name,
+							data: resumeData,
+						}),
+					});
+				} catch (putErr) {
+					console.warn("Could not sync resume sections to remote DB immediately:", putErr);
+				}
+
+				return res;
+			}
+			return localResumeStore.create(data);
 		} catch (error) {
 			console.warn("Falling back to local resume store for createResume", error);
 			return localResumeStore.create(data);
@@ -785,6 +832,26 @@ export const api = {
 				value: payload.value,
 			}),
 		}),
+
+	// 12a. POST: /api/openapi/ai/story-to-bullet-points
+	storyToBulletPoints: (payload: {
+		story: string;
+		role?: string;
+		company?: string;
+	}) => {
+		const path = VITE_AI_BASE_URL_DEV
+			? `${VITE_AI_BASE_URL_DEV.replace(/\/$/, "")}${VITE_AI_BASE_URL_DEV.endsWith("/openapi") ? "" : "/openapi"}/ai/story-to-bullet-points`
+			: "/api/openapi/ai/story-to-bullet-points";
+
+		return request<{ bullets: string[] }>(path, {
+			method: "POST",
+			body: JSON.stringify({
+				story: payload.story,
+				...(payload.role?.trim() ? { role: payload.role.trim() } : {}),
+				...(payload.company?.trim() ? { company: payload.company.trim() } : {}),
+			}),
+		});
+	},
 
 	// 13. GET: /analytics/users
 	fetchUserAnalytics: (page: number, limit: number, startDate?: string, endDate?: string) => {

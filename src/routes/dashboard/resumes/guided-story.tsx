@@ -232,11 +232,15 @@ export function GuidedStoryRoute() {
 				if (data.sections?.projects?.items) {
 					data.sections.projects.items.forEach((proj: any, idx: number) => {
 						const bullets = parseBullets(proj.description);
+						const cleanRole =
+							typeof proj.role === "string" && !/<[^>]+>/.test(proj.role) && proj.role.length <= 100
+								? proj.role.trim()
+								: "";
 						loadedEntries.push({
 							id: proj.id || `proj_${idx}`,
 							category: "projects",
 							title: proj.name || "Project",
-							organization: proj.role || "",
+							organization: cleanRole,
 							dates: proj.period || "",
 							description: bullets.join(". "),
 							points: bullets,
@@ -398,7 +402,15 @@ export function GuidedStoryRoute() {
 			const saved = localStorage.getItem("resume_buddy_outline_entries");
 			if (saved) {
 				const parsed = JSON.parse(saved);
-				if (Array.isArray(parsed)) return parsed;
+				if (Array.isArray(parsed)) {
+					return parsed.map((entry: OutlineEntry) => ({
+						...entry,
+						organization:
+							entry.organization && !/<[^>]+>/.test(entry.organization) && entry.organization.length <= 100
+								? entry.organization
+								: "",
+					}));
+				}
 			}
 		} catch { }
 		return [];
@@ -1234,6 +1246,15 @@ export function GuidedStoryRoute() {
 		const eduList = currentEntries.filter((e) => e.category === "education");
 		const volList = currentEntries.filter((e) => e.category === "volunteer");
 
+		// Helper to format points as HTML list for resume sections
+		const toHtmlDescription = (points?: string[], desc?: string) => {
+			const cleanPoints = (points || []).map((p) => p.trim()).filter(Boolean);
+			if (cleanPoints.length > 0) {
+				return `<ul>${cleanPoints.map((p) => `<li>${p}</li>`).join("")}</ul>`;
+			}
+			return desc ? (desc.startsWith("<") ? desc : `<p>${desc}</p>`) : "";
+		};
+
 		// Construct populated ResumeData strictly complying with Reactive Resume v4 schema
 		const newResumeData: ResumeData = {
 			...defaultResumeData,
@@ -1260,12 +1281,12 @@ export function GuidedStoryRoute() {
 					items: workList.map((w) => ({
 						id: w.id,
 						hidden: false,
-						company: w.organization || "",
+						company: w.organization || w.title,
 						position: w.title,
 						location: "",
 						period: w.dates || "",
 						website: { url: "", label: "" },
-						description: w.description ? `<p>${w.description}</p>` : "",
+						description: toHtmlDescription(w.points, w.description),
 					})),
 				},
 				projects: {
@@ -1279,7 +1300,7 @@ export function GuidedStoryRoute() {
 						role: p.organization || "",
 						period: p.dates || "",
 						website: { url: "", label: "" },
-						description: p.description ? `<p>${p.description}</p>` : "",
+						description: toHtmlDescription(p.points, p.description),
 					})),
 				},
 				education: {
@@ -1289,14 +1310,14 @@ export function GuidedStoryRoute() {
 					items: eduList.map((e) => ({
 						id: e.id,
 						hidden: false,
-						school: e.organization || "",
+						school: e.organization || e.title,
 						degree: e.title || "",
 						area: "",
 						grade: "",
 						location: "",
 						period: e.dates || "",
 						website: { url: "", label: "" },
-						description: e.description ? `<p>${e.description}</p>` : "",
+						description: e.description ? (e.description.startsWith("<") ? e.description : `<p>${e.description}</p>`) : "",
 						currentlyStudyingHere: false,
 					})),
 				},
@@ -1322,12 +1343,12 @@ export function GuidedStoryRoute() {
 					items: volList.map((v) => ({
 						id: v.id,
 						hidden: false,
-						organization: v.organization || "",
+						organization: v.organization || v.title,
 						position: v.title || "",
 						location: "",
 						period: v.dates || "",
 						website: { url: "", label: "" },
-						description: v.description ? `<p>${v.description}</p>` : "",
+						description: toHtmlDescription(v.points, v.description),
 					})),
 				},
 			},
@@ -1767,12 +1788,17 @@ export function GuidedStoryRoute() {
 
 		setIsExtractingTopics(true);
 		const targetEntry = outlineEntries.find((e) => e.id === entryId) || outlineEntries[0];
+		const safeOrg =
+			targetEntry?.organization && !/<[^>]+>/.test(targetEntry.organization) && targetEntry.organization.length <= 100
+				? targetEntry.organization.trim()
+				: undefined;
+		const safeTitle = targetEntry?.title?.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim() || targetRole || "Experience";
 
 		try {
-			// Extract 2 to 4 distinct topics/items from the answer
+			// Extract 2 to 4 distinct topics/items from the answer via backend /api/openapi/ai/story-to-bullet-points
 			const extracted = await extractTopicsFromStory(
-				targetEntry.title,
-				targetEntry.organization,
+				safeTitle,
+				safeOrg,
 				trimmed
 			);
 
@@ -1794,7 +1820,7 @@ export function GuidedStoryRoute() {
 			setStoriesViewMode("checklist");
 			setExperienceInputText("");
 
-			const orgName = targetEntry.organization || targetEntry.title;
+			const orgName = safeOrg || safeTitle || "your experience";
 			speakText(`Here's what I heard. ${topicItems.length} things from ${orgName}. Each one can become a bullet.`);
 		} catch (err) {
 			console.warn("Failed to extract topics:", err);
@@ -4248,7 +4274,12 @@ export function GuidedStoryRoute() {
 								/* ── CHECKLIST MODE: "Here's what I heard" matching user screenshots 1 & 2 ── */
 								(() => {
 									const activeEntry = outlineEntries.find((e) => e.id === interviewActiveEntryId) || outlineEntries[0];
-									const orgName = activeEntry?.organization || activeEntry?.title || "your experience";
+									const safeOrg =
+										activeEntry?.organization && !/<[^>]+>/.test(activeEntry.organization) && activeEntry.organization.length <= 100
+											? activeEntry.organization.trim()
+											: "";
+									const safeTitle = activeEntry?.title?.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim() || "";
+									const orgName = safeOrg || safeTitle || "your experience";
 									const selectedCount = extractedTopics.filter((t) => t.selected).length;
 
 									return (
@@ -4264,10 +4295,10 @@ export function GuidedStoryRoute() {
 															{activeEntry?.category === "work" ? "WORK EXPERIENCE" : activeEntry?.category.toUpperCase()}
 														</span>
 														<h2 className="text-xl font-extrabold text-white">
-															{activeEntry?.title}
+															{safeTitle || activeEntry?.title}
 														</h2>
 														<p className="text-xs text-slate-400">
-															{activeEntry?.organization} {activeEntry?.dates ? `· ${activeEntry.dates}` : ""}
+															{safeOrg} {activeEntry?.dates ? `${safeOrg ? "· " : ""}${activeEntry.dates}` : ""}
 														</p>
 													</div>
 												</div>
