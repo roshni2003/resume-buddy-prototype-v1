@@ -43,6 +43,13 @@ export function isValidPhone(phone: string): boolean {
 }
 
 /**
+ * Strips non-digit characters and caps phone input at 10 digits.
+ */
+export function sanitizePhoneInput(value: string): string {
+	return value.replace(/\D/g, "").slice(0, 10);
+}
+
+/**
  * Validates optional phone number. If provided and non-empty, must be valid.
  */
 export function isValidOptionalPhone(phone: string): boolean {

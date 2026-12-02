@@ -58,10 +58,11 @@ function getTemplateComponent(template: Template) {
 type Props = React.ComponentProps<"div"> & {
 	pageClassName?: string;
 	showPageNumbers?: boolean;
+	showPlaceholders?: boolean;
 };
 
 export const ResumePreview = forwardRef<HTMLDivElement, Props>(
-	({ showPageNumbers = false, pageClassName, className, ...props }, ref) => {
+	({ showPageNumbers = false, showPlaceholders = false, pageClassName, className, ...props }, ref) => {
 		const picture = useResumeStore((state) => state.resume.data.picture);
 		const metadata = useResumeStore((state) => state.resume.data.metadata);
 		const [measurements, setMeasurements] = useState<Record<string, number>>({});
@@ -69,7 +70,7 @@ export const ResumePreview = forwardRef<HTMLDivElement, Props>(
 		useWebfonts(metadata.typography);
 		const style = useCSSVariables({ picture, metadata });
 
-		const { pages, itemDistribution, isOverflowing } = useResumePagination(measurements);
+		const { pages, itemDistribution, isOverflowing } = useResumePagination(measurements, showPlaceholders);
 
 		const iconProps = useMemo<ExtendedIconProps>(() => {
 			return {
@@ -123,6 +124,7 @@ export const ResumePreview = forwardRef<HTMLDivElement, Props>(
 							pageLayout={pageLayout}
 							pageClassName={pageClassName}
 							showPageNumbers={showPageNumbers}
+							showPlaceholders={showPlaceholders}
 							itemDistribution={itemDistribution}
 							isOverflowing={isOverflowing}
 							totalNumberOfPages={pages.length}
@@ -139,6 +141,7 @@ type PageContainerProps = {
 	pageLayout: z.infer<typeof pageLayoutSchema>;
 	pageClassName?: string;
 	showPageNumbers?: boolean;
+	showPlaceholders?: boolean;
 	itemDistribution?: Record<string, string[][]>;
 	isOverflowing?: boolean;
 	totalNumberOfPages: number;
@@ -149,6 +152,7 @@ function PageContainer({
 	pageLayout,
 	pageClassName,
 	showPageNumbers = false,
+	showPlaceholders = false,
 	itemDistribution,
 	isOverflowing,
 	totalNumberOfPages,
@@ -174,7 +178,7 @@ function PageContainer({
 
 			<div ref={pageRef} className={cn(`page page-${pageIndex}`, styles.page, pageClassName)}>
 				{isReviewing && <div className={styles.scanner} />}
-				<ResumePageContext.Provider value={{ pageIndex, itemDistribution }}>
+				<ResumePageContext.Provider value={{ pageIndex, itemDistribution, showPlaceholders }}>
 					<TemplateComponent pageIndex={pageIndex} pageLayout={pageLayout} />
 				</ResumePageContext.Provider>
 			</div>

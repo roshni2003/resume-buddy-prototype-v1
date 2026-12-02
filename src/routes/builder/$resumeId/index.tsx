@@ -164,6 +164,7 @@ function RouteComponent() {
 					<ResumePreview
 						ref={previewRef}
 						showPageNumbers
+						showPlaceholders
 						className="flex flex-col items-start gap-3 transition-transform duration-300 ease-in-out sm:gap-4 md:gap-6"
 						style={{
 							transform: `scale(${scale})`,

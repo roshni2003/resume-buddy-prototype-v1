@@ -29,7 +29,6 @@ import { defaultResumeData } from "@/schema/resume/data";
 import { templates } from "@/dialogs/resume/template/data";
 import type { Template } from "@/schema/templates";
 import { localResumeStore } from "@/utils/local-resumes";
-import { parseResumeWithGemini } from "@/utils/gemini-resume-parser";
 import {
 	isValidEmail,
 	isValidOptionalPhone,
@@ -39,6 +38,7 @@ import {
 	getNameValidationError,
 	getCharacterOnlyValidationError,
 	sanitizeToCharactersOnly,
+	sanitizePhoneInput,
 	getDatePeriodValidationError,
 } from "@/utils/validation";
 
@@ -209,23 +209,121 @@ function UploadRouteComponent() {
 			setProgressText("Uploading document to Zoe AI...");
 			setProgressPercent(25);
 
-			// Use Gemini directly in the browser — parses the actual PDF/DOCX content
-			const geminiResult = await parseResumeWithGemini(file);
+			let contact: any = null;
+			let skills: string[] = [];
+			let parsedEntries: FoundEntry[] = [];
+			let parsedRawData: any = null;
+
+			// 1. First attempt: call backend resumeUpload endpoint (/ai/resume-upload)
+			// This uses the backend's AI / parser microservice directly without needing a client-side Gemini key.
+			let backendParsed = false;
+			try {
+				const response = await api.resumeUpload({ resume_upload: file });
+				if (response && (response.data || response.basics || response.sections)) {
+					const data = response.data || response;
+					const basics = data.basics || {};
+					const sections = data.sections || {};
+
+					contact = {
+						fullName: basics.name || "",
+						professionalTitle: basics.headline || "",
+						email: basics.email || "",
+						phone: basics.phone || "",
+						location: basics.location || "",
+						links: basics.website?.url || "",
+						summary: data.summary?.content?.replace(/<[^>]+>/g, "") || "",
+					};
+
+					// Extract skills
+					const skillItems = sections.skills?.items || [];
+					for (const item of skillItems) {
+						if (item.name) skills.push(item.name);
+						if (Array.isArray(item.keywords)) skills.push(...item.keywords);
+					}
+					skills = Array.from(new Set(skills)).filter(Boolean);
+
+					const parseHtmlBullets = (html?: string) => {
+						if (!html) return [];
+						return html
+							.replace(/<\/(li|p|div|br)>/gi, "\n")
+							.replace(/<[^>]+>/g, "")
+							.split("\n")
+							.map((s: string) => s.replace(/^[•\-*]\s*/, "").trim())
+							.filter(Boolean);
+					};
+
+					// Extract experience entries
+					const expItems = sections.experience?.items || [];
+					for (const [idx, exp] of expItems.entries()) {
+						const rawExpDesc = exp.summary || exp.description || "";
+						const pts = parseHtmlBullets(rawExpDesc);
+						parsedEntries.push({
+							id: `work_${Date.now()}_${idx}`,
+							title: exp.position || exp.company || `Role ${idx + 1}`,
+							organization: exp.company || "",
+							dates: exp.period || exp.date || "",
+							category: "work",
+							description: pts.join("\n") || rawExpDesc.replace(/<[^>]+>/g, " ").trim(),
+							points: pts,
+						});
+					}
+
+					// Extract project entries
+					const projItems = sections.projects?.items || [];
+					for (const [idx, proj] of projItems.entries()) {
+						const rawProjDesc = proj.summary || proj.description || "";
+						const pts = parseHtmlBullets(rawProjDesc);
+						const cleanRole = typeof proj.role === "string" && !/<[^>]+>/.test(proj.role) ? proj.role.trim() : "";
+						parsedEntries.push({
+							id: `proj_${Date.now()}_${idx}`,
+							title: proj.name || `Project ${idx + 1}`,
+							organization: cleanRole || (typeof proj.organization === "string" && !/<[^>]+>/.test(proj.organization) ? proj.organization.trim() : ""),
+							dates: proj.period || proj.date || "",
+							category: "projects",
+							description: pts.join("\n") || rawProjDesc.replace(/<[^>]+>/g, " ").trim(),
+							points: pts,
+						});
+					}
+
+					// Extract education entries
+					const eduItems = sections.education?.items || [];
+					for (const [idx, edu] of eduItems.entries()) {
+						const grade = edu.grade || edu.score || "";
+						parsedEntries.push({
+							id: `edu_${Date.now()}_${idx}`,
+							title: edu.degree || edu.studyType || edu.area || "Degree",
+							organization: edu.school || edu.institution || "",
+							dates: edu.period || edu.date || "",
+							category: "education",
+							description: grade ? `Score: ${grade}` : "",
+							points: grade ? [`Score: ${grade}`] : [],
+						});
+					}
+
+					parsedRawData = data;
+					backendParsed = true;
+				}
+			} catch (backendErr) {
+				console.warn("Backend resumeUpload failed:", backendErr);
+				throw backendErr;
+			}
+
+			if (!backendParsed || !contact) {
+				throw new Error("Resume parsing service did not return parsed resume data. Please try again.");
+			}
 
 			setProgressPercent(80);
 			setProgressText("Identifying skills, contact info, and contributions...");
 
-			const { contact, skills, entries: parsedEntries } = geminiResult;
-
-			// Build ParsedResumeData from Gemini output
+			// Build ParsedResumeData
 			const mappedData: ParsedResumeData = {
-				fullName: contact.fullName || "",
-				professionalTitle: contact.professionalTitle || "",
-				email: contact.email || "",
-				phone: contact.phone || "",
-				location: contact.location || "",
-				links: contact.links || "",
-				summary: contact.summary || "",
+				fullName: contact?.fullName || "",
+				professionalTitle: contact?.professionalTitle || "",
+				email: contact?.email || "",
+				phone: contact?.phone || "",
+				location: contact?.location || "",
+				links: contact?.links || "",
+				summary: contact?.summary || "",
 				experience: [],
 				education: [],
 				skills,
@@ -233,15 +331,15 @@ function UploadRouteComponent() {
 
 			setParsedData(mappedData);
 
-			// Store a synthetic fullResumeData shape for compatibility
+			// Store fullResumeData shape for compatibility
 			setFullResumeData({
-				data: {
+				data: parsedRawData || {
 					basics: {
-						name: contact.fullName,
-						headline: contact.professionalTitle,
-						email: contact.email,
-						phone: contact.phone,
-						location: contact.location,
+						name: contact?.fullName,
+						headline: contact?.professionalTitle,
+						email: contact?.email,
+						phone: contact?.phone,
+						location: contact?.location,
 					},
 					sections: {
 						skills: {
@@ -260,15 +358,14 @@ function UploadRouteComponent() {
 			});
 
 			// Populate verification inputs
-			setConfirmName(contact.fullName);
-			setConfirmHeadline(contact.professionalTitle);
-			setConfirmEmail(contact.email);
-			setConfirmPhone(contact.phone);
-			setConfirmLocation(contact.location);
-			setConfirmLinks(contact.links);
+			setConfirmName(contact?.fullName || "");
+			setConfirmHeadline(contact?.professionalTitle || "");
+			setConfirmEmail(contact?.email || "");
+			setConfirmPhone(contact?.phone || "");
+			setConfirmLocation(contact?.location || "");
+			setConfirmLinks(contact?.links || "");
 
-			// Use Gemini-parsed entries directly
-			setFoundEntries(parsedEntries as FoundEntry[]);
+			setFoundEntries(parsedEntries);
 
 			// Complete progress and navigate to confirmation screen
 			setProgressPercent(100);
@@ -278,14 +375,7 @@ function UploadRouteComponent() {
 				setUploadState("confirm_import");
 			}, 500);
 		} catch (e: any) {
-			const msg = e.message || "";
-			if (msg.includes("GEMINI_NO_API_KEY")) {
-				setUploadError(
-					"No AI API key configured. Please add VITE_AI_API_KEY=your_gemini_key to your .env file and restart the dev server."
-				);
-			} else {
-				setUploadError(msg || "Failed to parse document. Please check the format and try again.");
-			}
+			setUploadError(e.message || "Failed to parse document. Please check the format and try again.");
 			setUploadState("idle");
 		}
 	};
@@ -760,11 +850,13 @@ function UploadRouteComponent() {
 								<div className="space-y-1">
 									<label className="text-[11px] font-semibold text-slate-300">Phone · Optional</label>
 									<input
-										type="text"
+										type="tel"
+										inputMode="numeric"
+										maxLength={10}
 										value={confirmPhone}
-										onChange={(e) => setConfirmPhone(e.target.value)}
+										onChange={(e) => setConfirmPhone(sanitizePhoneInput(e.target.value))}
 										className={`w-full rounded-xl bg-[#060c15] border ${confirmPhone && getPhoneValidationError(confirmPhone) ? "border-rose-500 focus:border-rose-500" : "border-slate-800 focus:border-emerald-500"} text-white px-3.5 py-2 text-xs outline-none transition-colors`}
-										placeholder="+91 1234567890"
+										placeholder="9876543210"
 									/>
 									{confirmPhone && getPhoneValidationError(confirmPhone) && (
 										<p className="text-[11px] text-rose-400 mt-1">{getPhoneValidationError(confirmPhone)}</p>

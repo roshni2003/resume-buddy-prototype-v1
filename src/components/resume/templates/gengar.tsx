@@ -218,9 +218,12 @@ function Header() {
 						<PageIcon icon="phone" />
 						<InlineEditableText
 							as="a"
+							singleLine
+							digitsOnly
+							maxDigits={10}
 							href={basics.phone ? `tel:${basics.phone}` : undefined}
 							value={basics.phone}
-							placeholder="+91 98765 43210"
+							placeholder="9876543210"
 							onChange={handlePhoneChange}
 						/>
 					</div>

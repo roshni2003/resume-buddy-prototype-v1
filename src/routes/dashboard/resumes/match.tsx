@@ -96,78 +96,29 @@ function MatchToJobRouteComponent() {
 		{ value: "10+ years", label: "10+ years" },
 	];
 
-	// Helper to analyze resume data purely on the client side without backend APIs
-	const analyzeResumeDataLocally = (resumeData: any, targetRole: string, companyName: string, jdText: string): JDMatchResult => {
-		const basics = resumeData?.basics || {};
-		const sections = resumeData?.sections || {};
-		const summary = resumeData?.summary?.content || "";
+	// Check if a resume has minimal valid data to be matched
+	const getResumeValidationState = (r: any): { isValid: boolean; reason?: string } => {
+		const data = r?.data;
+		if (!data) return { isValid: false, reason: "Empty resume" };
 
-		const hasSummary = Boolean(summary && summary.trim().length > 20);
-		const expItems = sections?.experience?.items || [];
-		const eduItems = sections?.education?.items || [];
-		const skillItems = sections?.skills?.items || [];
-		const projectItems = sections?.projects?.items || [];
+		const name = data.basics?.name?.trim();
+		const expItems = data.sections?.experience?.items || [];
+		const eduItems = data.sections?.education?.items || [];
+		const projItems = data.sections?.projects?.items || [];
+		const skillItems = data.sections?.skills?.items || [];
 
-		const missingSections: string[] = [];
-		if (!basics.name || !basics.headline) missingSections.push("Personal details & Target Headline");
-		if (!hasSummary) missingSections.push("Professional Summary");
-		if (expItems.length === 0) missingSections.push("Work Experience");
-		if (eduItems.length === 0) missingSections.push("Education History");
-		if (skillItems.length === 0) missingSections.push("Skills List");
-
-		const suggestions: string[] = [];
-		if (!hasSummary) {
-			suggestions.push("Add a targeted 2-3 line career summary highlighting your core strengths.");
+		// Resume should at least have a candidate name and at least one section with content (experience, project, education, or skill)
+		if (!name) {
+			return { isValid: false, reason: "Missing candidate name" };
 		}
-		if (expItems.length === 0) {
-			suggestions.push("Add at least 1-2 practical experiences or projects with measurable contributions.");
-		} else {
-			suggestions.push("Strengthen experience bullet points by connecting your tools directly to project outcomes.");
-		}
-		if (eduItems.length === 0) {
-			suggestions.push("List your primary degree, university, and graduation year so recruiters can verify your background.");
-		}
-		if (skillItems.length < 5) {
-			suggestions.push("Expand your core skills list with relevant technologies and tools mentioned in your target role.");
+		if (expItems.length === 0 && eduItems.length === 0 && projItems.length === 0 && skillItems.length === 0) {
+			return { isValid: false, reason: "No experiences, education, or skills found" };
 		}
 
-		// Calculate client-side completion / match score
-		let score = 50;
-		if (hasSummary) score += 10;
-		if (expItems.length > 0) score += 15;
-		if (eduItems.length > 0) score += 10;
-		if (skillItems.length >= 4) score += 15;
-
-		const roleTokens = (targetRole || "developer software engineer")
-			.toLowerCase()
-			.split(/[\s,/]+/)
-			.filter((t) => t.length > 2);
-		const matchedSkills: string[] = [];
-		const missingSkills: string[] = [];
-
-		skillItems.forEach((s: any) => {
-			const name = typeof s === "string" ? s : s?.name || "";
-			if (name) matchedSkills.push(name);
-		});
-
-		roleTokens.forEach((tok) => {
-			if (!matchedSkills.some((m) => m.toLowerCase().includes(tok))) {
-				missingSkills.push(tok.charAt(0).toUpperCase() + tok.slice(1));
-			}
-		});
-
-		return {
-			match_score: Math.min(score, 94),
-			verdict: missingSections.length === 0 ? "Strong Foundational Profile" : "Profile Needs Completion",
-			matched_keywords: matchedSkills.slice(0, 8),
-			missing_keywords: missingSections.slice(0, 5),
-			missing_skills: missingSkills.slice(0, 4),
-			suggestions: suggestions.length > 0 ? suggestions : ["Profile looks well-rounded. Review layout before export."],
-			summary: `Client-side review of ${basics.name || "candidate"}'s resume for ${targetRole || "target position"}. Identified ${matchedSkills.length} existing skills and ${missingSections.length} recommended sections to enhance.`,
-		};
+		return { isValid: true };
 	};
 
-	// Call real JD Match API or fallback to instant client-side analysis in standalone mode
+	// Call real JD Match API; do not generate fake client-side report if API fails
 	const handleRunMatch = async () => {
 		if (!selectedResumeId) return;
 		if (selectedResumeId === "file_upload" && !uploadingFile) return;
@@ -175,55 +126,23 @@ function MatchToJobRouteComponent() {
 		setMatchError(null);
 		setStep("loading");
 
-		// Fetch selected local resume if available
-		let localResume: any = null;
-		if (selectedResumeId !== "file_upload") {
-			try {
-				localResume = await api.fetchResume(selectedResumeId);
-			} catch {
-				// ignore
-			}
-		}
-
 		try {
-			let res: any = null;
 			const fullJobDescription = `Role: ${role}\nCompany: ${company}\n\nJob Description:\n${jobDescription}`;
-
-			// Try remote API if connected, else catch immediately and fall back to local analysis
-			try {
-				if (selectedResumeId === "file_upload") {
-					res = await api.jdMatchUpload({ resume_upload: uploadingFile!, jd_text: fullJobDescription });
-				} else {
-					res = await api.jdMatch({ resume_id: selectedResumeId, jd_text: fullJobDescription });
-				}
-			} catch (apiErr) {
-				console.info("[Resume Review] Remote API offline or unavailable, using standalone client analysis:", apiErr);
-			}
+			const res =
+				selectedResumeId === "file_upload"
+					? await api.jdMatchUpload({ resume_upload: uploadingFile!, jd_text: fullJobDescription })
+					: await api.jdMatch({ resume_id: selectedResumeId, jd_text: fullJobDescription });
 
 			if (res?.success && res?.jdMatch) {
 				setMatchResult(res.jdMatch);
 				setStep("report");
 			} else {
-				// Standalone fallback: Analyze local resume data or uploaded file
-				const analysis = analyzeResumeDataLocally(
-					localResume?.data || defaultResumeData,
-					role || "Professional",
-					company || "Company",
-					jobDescription
-				);
-				setMatchResult(analysis);
-				setStep("report");
+				setMatchError("Unable to complete job description match from the backend service.");
+				setStep("pick_resume");
 			}
 		} catch (e: any) {
-			// Fallback safely to client-side report without showing raw errors to user
-			const analysis = analyzeResumeDataLocally(
-				localResume?.data || defaultResumeData,
-				role || "Professional",
-				company || "Company",
-				jobDescription
-			);
-			setMatchResult(analysis);
-			setStep("report");
+			setMatchError(e?.message || "Failed to run job description match. Please ensure the backend service is available.");
+			setStep("pick_resume");
 		}
 	};
 
@@ -247,41 +166,23 @@ function MatchToJobRouteComponent() {
 				})),
 			};
 
-			let res: any = null;
-			try {
-				res = await api.onboardingJdMatch({
-					jd_text: fullJobDescription,
-					onboarding_questions: onboardingQuestions,
-					onboarding_answers: formattedAnswers as any,
-				});
-			} catch (apiErr) {
-				console.info("[Resume Review] Remote onboarding match offline, providing standalone report.");
-			}
+			const res = await api.onboardingJdMatch({
+				jd_text: fullJobDescription,
+				onboarding_questions: onboardingQuestions,
+				onboarding_answers: formattedAnswers as any,
+			});
 
 			if (res?.success || res?.jd_match_id) {
 				setMatchResult(res.jdMatch || res.report);
 				setJdMatchId(res.jd_match_id);
 				setStep("report");
 			} else {
-				// Standalone simulated report
-				const simulated = analyzeResumeDataLocally(
-					defaultResumeData,
-					role || "Role",
-					company || "Company",
-					fullJobDescription
-				);
-				setMatchResult(simulated);
-				setStep("report");
+				setMatchError("Unable to complete onboarding JD match from the backend service.");
+				setStep("start_fresh");
 			}
 		} catch (e: any) {
-			const simulated = analyzeResumeDataLocally(
-				defaultResumeData,
-				role || "Role",
-				company || "Company",
-				jobDescription
-			);
-			setMatchResult(simulated);
-			setStep("report");
+			setMatchError(e?.message || "Failed to run onboarding JD match. Please ensure the backend service is available.");
+			setStep("start_fresh");
 		}
 	};
 
@@ -291,11 +192,113 @@ function MatchToJobRouteComponent() {
 	const [isCreating, setIsCreating] = useState(false);
 
 	const handleGenerateTailored = async () => {
-		if ((matchResult?.match_score ?? 0) < 30) {
+		const score = matchResult?.match_score ?? (matchResult as any)?.score ?? 0;
+		if (score < 30) {
 			setStep("low_score_warning");
 			return;
 		}
 		setStep("choose_template");
+	};
+
+	const syncResumeToGuidedStoryStorage = (resumeData: any, newResumeId: string, template: string) => {
+		try {
+			if (!resumeData) return;
+			const parseBullets = (html?: string) => {
+				if (!html) return [];
+				return html
+					.replace(/<\/(li|p|div|br)>/gi, "\n")
+					.replace(/<[^>]*>/g, "")
+					.split("\n")
+					.map((b) => b.replace(/^[•\-*]\s*/, "").trim())
+					.filter(Boolean);
+			};
+
+			const loadedEntries: any[] = [];
+			if (resumeData.sections?.experience?.items) {
+				resumeData.sections.experience.items.forEach((exp: any, idx: number) => {
+					const bullets = parseBullets(exp.description);
+					loadedEntries.push({
+						id: exp.id || `work_${idx}`,
+						category: "work",
+						title: exp.position || exp.company || "Role",
+						organization: exp.company || "",
+						dates: exp.period || "",
+						description: bullets.join(". "),
+						points: bullets,
+					});
+				});
+			}
+
+			if (resumeData.sections?.projects?.items) {
+				resumeData.sections.projects.items.forEach((proj: any, idx: number) => {
+					const bullets = parseBullets(proj.description);
+					const cleanRole = typeof proj.role === "string" && !/<[^>]+>/.test(proj.role) && proj.role.length <= 100 ? proj.role.trim() : "";
+					loadedEntries.push({
+						id: proj.id || `proj_${idx}`,
+						category: "projects",
+						title: proj.name || "Project",
+						organization: cleanRole,
+						dates: proj.period || "",
+						description: bullets.join(". "),
+						points: bullets,
+					});
+				});
+			}
+
+			if (resumeData.sections?.education?.items) {
+				resumeData.sections.education.items.forEach((edu: any, idx: number) => {
+					loadedEntries.push({
+						id: edu.id || `edu_${idx}`,
+						category: "education",
+						title: edu.degree || edu.area || "Degree",
+						organization: edu.school || "",
+						dates: edu.period || "",
+						points: [],
+					});
+				});
+			}
+
+			if (resumeData.sections?.volunteer?.items) {
+				resumeData.sections.volunteer.items.forEach((vol: any, idx: number) => {
+					const bullets = parseBullets(vol.description);
+					loadedEntries.push({
+						id: vol.id || `vol_${idx}`,
+						category: "volunteer",
+						title: vol.position || vol.organization || "Volunteer",
+						organization: vol.organization || "",
+						dates: vol.period || "",
+						description: bullets.join(". "),
+						points: bullets,
+					});
+				});
+			}
+
+			const loadedSkills = (resumeData.sections?.skills?.items || [])
+				.map((s: any) => (typeof s === "string" ? s : s?.name))
+				.filter(Boolean);
+
+			const profileLinks = (resumeData.sections?.profiles?.items || [])
+				.map((p: any) => p.website?.url || p.username)
+				.filter(Boolean)
+				.join(", ");
+
+			const draftState = {
+				fullName: resumeData.basics?.name || "",
+				targetRole: resumeData.basics?.headline || role || "",
+				contactEmail: resumeData.basics?.email || "",
+				contactPhone: resumeData.basics?.phone || "",
+				contactLocation: resumeData.basics?.location || "",
+				contactLinks: profileLinks || resumeData.basics?.website?.url || "",
+				skillsList: loadedSkills,
+				selectedTemplate: template,
+				createdResumeId: newResumeId,
+			};
+
+			localStorage.setItem("resume_buddy_outline_entries", JSON.stringify(loadedEntries));
+			localStorage.setItem("resume_buddy_guided_story_draft", JSON.stringify(draftState));
+		} catch (err) {
+			console.warn("Could not sync resume draft to local storage", err);
+		}
 	};
 
 	const handleConfirmTemplate = async () => {
@@ -306,28 +309,30 @@ function MatchToJobRouteComponent() {
 				isCreatingRef.current = true;
 				setIsCreating(true);
 				const tailoredData = await api.tailorResume({ jd_match_id: jdMatchId, template: selectedTemplate });
-				
+				const finalData = {
+					...defaultResumeData,
+					...tailoredData.data,
+					metadata: {
+						...(tailoredData.data?.metadata || defaultResumeData.metadata),
+						template: selectedTemplate,
+						design: {
+							...(tailoredData.data?.metadata?.design || defaultResumeData.metadata.design),
+							colors: {
+								...(tailoredData.data?.metadata?.design?.colors || defaultResumeData.metadata.design.colors),
+								primary: templates[selectedTemplate].defaults.design.colors.primary,
+							},
+						},
+					}
+				};
+
 				const newResume = await api.createResume({
 					name: tailoredData.name || `Tailored: ${role} at ${company}`,
 					slug: tailoredData.slug || `tailored-${Date.now().toString(36)}`,
-					data: {
-						...defaultResumeData,
-						...tailoredData.data,
-						metadata: {
-							...(tailoredData.data?.metadata || defaultResumeData.metadata),
-							template: selectedTemplate,
-							design: {
-								...(tailoredData.data?.metadata?.design || defaultResumeData.metadata.design),
-								colors: {
-									...(tailoredData.data?.metadata?.design?.colors || defaultResumeData.metadata.design.colors),
-									primary: templates[selectedTemplate].defaults.design.colors.primary,
-								},
-							},
-						}
-					},
+					data: finalData,
 					withSampleData: false,
 				});
 
+				syncResumeToGuidedStoryStorage(finalData, newResume.id, selectedTemplate);
 				await queryClient.invalidateQueries({ queryKey: ["resumes"] });
 				window.history.replaceState(null, "", "/dashboard/resumes");
 				navigate({ to: "/dashboard/resumes/guided-story" as any, search: { step: "plan", resumeId: newResume.id } as any });
@@ -347,12 +352,12 @@ function MatchToJobRouteComponent() {
 				const updatedData = {
 					...originalResume.data,
 					metadata: {
-						...originalResume.data.metadata,
+						...originalResume.data?.metadata,
 						template: selectedTemplate,
 						design: {
-							...originalResume.data.metadata.design,
+							...originalResume.data?.metadata?.design,
 							colors: {
-								...originalResume.data.metadata.design.colors,
+								...originalResume.data?.metadata?.design?.colors,
 								primary: templates[selectedTemplate].defaults.design.colors.primary,
 							},
 						},
@@ -360,12 +365,13 @@ function MatchToJobRouteComponent() {
 				};
 				
 				const newResume = await api.createResume({
-					name: `Tailored: ${originalResume.name}`,
+					name: `Tailored: ${originalResume.name || role}`,
 					slug: `tailored-${Date.now().toString(36)}`,
 					data: updatedData,
 					withSampleData: false,
 				});
 				
+				syncResumeToGuidedStoryStorage(updatedData, newResume.id, selectedTemplate);
 				await queryClient.invalidateQueries({ queryKey: ["resumes"] });
 				// Force the history stack to have Dashboard before Builder so back button works correctly
 				window.history.replaceState(null, "", "/dashboard/resumes");
@@ -459,6 +465,7 @@ function MatchToJobRouteComponent() {
 					withSampleData: false,
 				});
 				
+				syncResumeToGuidedStoryStorage(resumeDataPayload, resume.id, selectedTemplate);
 				await queryClient.invalidateQueries({ queryKey: ["resumes"] });
 				// Force the history stack to have Dashboard before Builder so back button works correctly
 				window.history.replaceState(null, "", "/dashboard/resumes");
@@ -612,27 +619,39 @@ function MatchToJobRouteComponent() {
 
 					<div className="space-y-3">
 						{resumes.map((r: any, idx: number) => {
+							const validation = getResumeValidationState(r);
 							const isSelected = selectedResumeId === r.id;
 							const colors = ["bg-emerald-500", "bg-purple-500", "bg-amber-500", "bg-blue-500"];
 							const color = colors[idx % colors.length];
 							return (
 								<button
 									key={r.id}
+									disabled={!validation.isValid}
 									onClick={() => {
+										if (!validation.isValid) return;
 										setSelectedResumeId(r.id);
 										setUploadingFile(null);
 									}}
-									className={`cursor-pointer w-full flex items-center justify-between p-4 rounded-xl border transition-all ${
-										isSelected
-											? "bg-muted border-emerald-500/50"
-											: "bg-card/60 border-border hover:bg-muted/80"
+									className={`w-full flex items-center justify-between p-4 rounded-xl border transition-all ${
+										!validation.isValid
+											? "opacity-50 cursor-not-allowed bg-card/30 border-border"
+											: isSelected
+												? "cursor-pointer bg-muted border-emerald-500/50"
+												: "cursor-pointer bg-card/60 border-border hover:bg-muted/80"
 									}`}
 								>
 									<div className="flex items-center gap-4">
-										<div className={`w-1 h-10 rounded-full ${color}`} />
+										<div className={`w-1 h-10 rounded-full ${validation.isValid ? color : "bg-neutral-500"}`} />
 										<div className="text-left">
-											<h3 className="font-semibold text-foreground">{r.name || r.title || "Untitled Resume"}</h3>
-											<p className="text-xs text-foreground0">{formatLastModified(r.updatedAt || r.createdAt)}</p>
+											<div className="flex items-center gap-2">
+												<h3 className="font-semibold text-foreground">{r.name || r.title || "Untitled Resume"}</h3>
+												{!validation.isValid && (
+													<span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-rose-500/10 text-rose-500 border border-rose-500/20">
+														{validation.reason || "Incomplete"}
+													</span>
+												)}
+											</div>
+											<p className="text-xs text-muted-foreground">{formatLastModified(r.updatedAt || r.createdAt)}</p>
 										</div>
 									</div>
 									{isSelected && <CheckCircleIcon className="size-6 text-emerald-400" weight="fill" />}
@@ -752,9 +771,6 @@ function MatchToJobRouteComponent() {
 							<ArrowLeftIcon className="size-4" />
 							<span>Back</span>
 						</button>
-						<span className="text-[11px] font-bold tracking-wider uppercase px-2.5 py-1 rounded bg-slate-800 text-amber-300 border border-amber-500/20">
-							CLIENT ANALYSIS · STANDALONE
-						</span>
 					</div>
 
 					<div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
