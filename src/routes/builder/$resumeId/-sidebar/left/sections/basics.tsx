@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { basicsSchema } from "@/schema/resume/data";
-import { isValidOptionalEmail, isValidOptionalPhone } from "@/utils/validation";
+import { isValidOptionalEmail, isValidOptionalPhone, sanitizePhoneInput } from "@/utils/validation";
 import { SectionBase } from "../shared/section-base";
 import { CustomFieldsSection } from "./custom-fields";
 
@@ -174,7 +174,13 @@ export function BasicsSectionForm() {
 								<FormControl>
 									<StyledInput
 										{...field}
+										type="tel"
+										inputMode="numeric"
+										maxLength={10}
 										placeholder="e.g. 9849320412"
+										onChange={(e) => {
+											field.onChange(sanitizePhoneInput(e.target.value));
+										}}
 									/>
 								</FormControl>
 								<FormMessage className="text-xs text-red-500 mt-1" />

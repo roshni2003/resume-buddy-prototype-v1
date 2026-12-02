@@ -41,6 +41,7 @@ import {
 	getNameValidationError,
 	getCharacterOnlyValidationError,
 	sanitizeToCharactersOnly,
+	sanitizePhoneInput,
 	getDatePeriodValidationError,
 	getScoreValidationError,
 } from "@/utils/validation";
@@ -912,11 +913,13 @@ export function ManualBuilderRoute() {
 									<div>
 										<label className="block text-xs font-semibold text-slate-400 mb-1">Phone</label>
 										<input
-											type="text"
+											type="tel"
+											inputMode="numeric"
+											maxLength={10}
 											value={phone}
-											onChange={(e) => setPhone(e.target.value)}
+											onChange={(e) => setPhone(sanitizePhoneInput(e.target.value))}
 											className={`w-full rounded-xl border ${phone && getPhoneValidationError(phone) ? "border-rose-500 focus:border-rose-500" : "border-slate-800 focus:border-emerald-500"} bg-slate-900/80 px-3.5 py-2 text-sm text-white focus:outline-none`}
-											placeholder="e.g. +91 98765 43210"
+											placeholder="e.g. 9876543210"
 										/>
 										{phone && getPhoneValidationError(phone) && (
 											<p className="text-xs text-rose-400 mt-1">{getPhoneValidationError(phone)}</p>
@@ -1141,10 +1144,12 @@ export function ManualBuilderRoute() {
 											<label className="block text-xs font-semibold text-slate-300 mb-1.5">Phone (optional)</label>
 											<input
 												type="tel"
+												inputMode="numeric"
+												maxLength={10}
 												value={phone}
-												onChange={(e) => setPhone(e.target.value)}
+												onChange={(e) => setPhone(sanitizePhoneInput(e.target.value))}
 												className={`w-full rounded-xl border ${phone && getPhoneValidationError(phone) ? "border-rose-500 focus:border-rose-500" : "border-slate-800 focus:border-emerald-500"} bg-[#09101d] px-4 py-3 text-sm text-white focus:outline-none`}
-												placeholder="e.g. +91 98765 43210"
+												placeholder="e.g. 9876543210"
 											/>
 											{phone && getPhoneValidationError(phone) && (
 												<p className="text-xs text-rose-400 mt-1">{getPhoneValidationError(phone)}</p>

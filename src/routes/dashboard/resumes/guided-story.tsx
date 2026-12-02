@@ -51,6 +51,7 @@ import { slugify } from "@/utils/string";
 import { templates } from "@/dialogs/resume/template/data";
 import { defaultResumeData, type ResumeData } from "@/schema/resume/data";
 import { cn } from "@/utils/style";
+import { InlineEditableText } from "@/components/resume/shared/inline-editable-text";
 import {
 	isValidEmail,
 	isValidOptionalPhone,
@@ -60,6 +61,7 @@ import {
 	getNameValidationError,
 	getCharacterOnlyValidationError,
 	sanitizeToCharactersOnly,
+	sanitizePhoneInput,
 	getDatePeriodValidationError,
 } from "@/utils/validation";
 import { voiceAssistant, formatAchievementBullet } from "@/utils/voice-assistant";
@@ -67,7 +69,6 @@ import {
 	generateBulletsWithDeepSeek,
 	extractTopicsFromStory,
 	generateFollowUpQuestionForTopic,
-	getDeepSeekApiKey,
 	detectExperienceLevel,
 } from "@/utils/deepseek-client";
 import { getStoredUserProfile } from "@/utils/auth-token";
@@ -531,6 +532,7 @@ export function GuidedStoryRoute() {
 	const [showHowZoeHelpsModal, setShowHowZoeHelpsModal] = useState(false);
 	const [professionalSummary, setProfessionalSummary] = useState("");
 	const [isEditingSummary, setIsEditingSummary] = useState(false);
+	const [hasUserEditedSummary, setHasUserEditedSummary] = useState(false);
 
 	// Stories view mode: "overview" | "interview" (active question-answer) | "checklist" ("Here's what I heard") | "topic_drilldown" (asking about each topic one by one)
 	const [storiesViewMode, setStoriesViewMode] = useState<"overview" | "interview" | "checklist" | "topic_drilldown">("overview");
@@ -911,27 +913,122 @@ export function GuidedStoryRoute() {
 		toast.success("Experience placed in priority order!");
 	};
 
-	const generateProfessionalSummary = (entries: OutlineEntry[], roleName: string) => {
-		const topExperiences = entries.filter((e) => e.category === "work" || e.category === "projects");
-		const expTitles = topExperiences.slice(0, 3).map((e) => e.title);
-		const bulletSample = topExperiences.flatMap((e) => e.points || []).filter(Boolean);
+	const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-		// The summary must remain strictly EMPTY until the user has filled in their details and completed actual story points/bullets
-		if (entries.length === 0 || topExperiences.length === 0 || bulletSample.length === 0) {
-			return "";
+	const ensureBackendResumeId = async (): Promise<string | null> => {
+		const candidate = createdResumeId || search?.resumeId;
+		if (candidate && UUID_REGEX.test(candidate)) {
+			return candidate;
 		}
 
-		const role = roleName || "Professional";
-		let autoSummary = `${role} with demonstrated experience in modern software engineering`;
-		if (expTitles.length > 0) {
-			autoSummary += `, having contributed across ${expTitles.join(", ")}`;
+		const resumeName = targetRole ? `${targetRole} Resume` : fullName ? `${fullName}'s Resume` : "My Resume";
+		const resumePayload = buildResumeDataFromState();
+		const created = await api.createRemoteResume({
+			name: resumeName,
+			slug: `${slugify(resumeName)}-${Date.now().toString(36)}`,
+			withSampleData: false,
+			data: resumePayload,
+		});
+
+		if (created?.id && UUID_REGEX.test(created.id)) {
+			setCreatedResumeId(created.id);
+			try {
+				const rawDraft = localStorage.getItem("resume_buddy_guided_story_draft");
+				const parsedDraft = rawDraft ? JSON.parse(rawDraft) : {};
+				localStorage.setItem(
+					"resume_buddy_guided_story_draft",
+					JSON.stringify({
+						...parsedDraft,
+						targetRole,
+						fullName,
+						contactEmail,
+						contactPhone,
+						contactLocation,
+						contactLinks,
+						skillsList,
+						selectedTemplate,
+						createdResumeId: created.id,
+						updatedAt: new Date().toISOString(),
+					})
+				);
+			} catch { }
+			return created.id;
 		}
-		autoSummary += `. Proven track record in ${bulletSample[0].charAt(0).toLowerCase() + bulletSample[0].slice(1).replace(/\.$/, "")}`;
-		if (bulletSample[1]) {
-			autoSummary += `, while actively ${bulletSample[1].charAt(0).toLowerCase() + bulletSample[1].slice(1).replace(/\.$/, "")}`;
+		return null;
+	};
+
+	const handleGenerateSummaryWithAI = async () => {
+		const toastId = toast.loading("Zoe is generating summary...");
+		try {
+			const activeId = await ensureBackendResumeId();
+			if (!activeId) {
+				toast.error("Could not obtain a valid resume ID from backend.", { id: toastId });
+				return;
+			}
+
+			// Sync latest resume content before requesting summary generation
+			const resumePayload = buildResumeDataFromState();
+			try {
+				await api.updateResume(activeId, { data: resumePayload });
+			} catch {
+				// Non-fatal; value payload also carries context
+			}
+
+			const topRoles = outlineEntries
+				.filter((e) => e.category === "work")
+				.slice(0, 2)
+				.map((e) => `${e.title}${e.organization ? ` at ${e.organization}` : ""}`)
+				.join(", ");
+			const topSkills = skillsList.slice(0, 5).join(", ");
+			const conciseContext = [
+				targetRole ? `Role: ${targetRole}` : "",
+				topRoles ? `Experience: ${topRoles}` : "",
+				topSkills ? `Skills: ${topSkills}` : "",
+			]
+				.filter(Boolean)
+				.join(". ") || `Name: ${fullName || "Candidate"}`;
+
+			const summaryInputValue =
+				hasUserEditedSummary && professionalSummary.trim()
+					? professionalSummary.trim()
+					: conciseContext;
+
+			const response = await api.generateAIContent({
+				resume_id: activeId,
+				type: "summary",
+				value: summaryInputValue,
+			});
+
+			const extractText = (val: unknown): string => {
+				if (typeof val === "string") return val;
+				if (val && typeof val === "object") {
+					const obj = val as Record<string, unknown>;
+					for (const key of ["summary", "content", "text", "result", "message"]) {
+						if (typeof obj[key] === "string" && (obj[key] as string).trim()) {
+							return obj[key] as string;
+						}
+					}
+					for (const v of Object.values(obj)) {
+						const nested = extractText(v);
+						if (nested.trim()) return nested;
+					}
+				}
+				return "";
+			};
+
+			const raw = extractText(response);
+			const cleanSummary = raw.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+			if (!cleanSummary) {
+				toast.error("Backend AI did not return a summary.", { id: toastId });
+				return;
+			}
+			setProfessionalSummary(cleanSummary);
+			setHasUserEditedSummary(false);
+			toast.success("Summary generated from backend AI!", { id: toastId });
+		} catch (err: any) {
+			console.warn("Backend summary generation failed:", err);
+			toast.error(err?.message || "Failed to generate summary from backend AI.", { id: toastId });
 		}
-		autoSummary += ".";
-		return autoSummary;
 	};
 
 	// Build complete ResumeData from current Guided Story state
@@ -984,11 +1081,11 @@ export function GuidedStoryRoute() {
 		const updatedPages = existingPages.map((page: any, idx: number) =>
 			idx === 0
 				? {
-						...page,
-						fullWidth: isNoSidebar,
-						main: isNoSidebar ? allSecs : allSecs.filter((s: string) => !sidebarSections.includes(s)),
-						sidebar: isNoSidebar ? [] : allSecs.filter((s: string) => sidebarSections.includes(s)),
-					}
+					...page,
+					fullWidth: isNoSidebar,
+					main: isNoSidebar ? allSecs : allSecs.filter((s: string) => !sidebarSections.includes(s)),
+					sidebar: isNoSidebar ? [] : allSecs.filter((s: string) => sidebarSections.includes(s)),
+				}
 				: { ...page, fullWidth: isNoSidebar, main: [], sidebar: [] }
 		);
 
@@ -1005,20 +1102,20 @@ export function GuidedStoryRoute() {
 			},
 			summary: {
 				...base.summary,
-				hidden: !professionalSummary,
+				hidden: false,
 				content: professionalSummary ? `<p>${professionalSummary}</p>` : "",
 			},
 			sections: {
 				...base.sections,
 				profiles: {
 					...(base.sections?.profiles || defaultResumeData.sections.profiles),
-					hidden: profileItems.length === 0,
+					hidden: false,
 					items: profileItems,
 				},
 				experience: {
 					title: "Experience",
 					columns: 1,
-					hidden: workList.length === 0,
+					hidden: false,
 					items: workList.map((w) => ({
 						id: w.id,
 						hidden: false,
@@ -1033,7 +1130,7 @@ export function GuidedStoryRoute() {
 				projects: {
 					title: "Projects",
 					columns: 1,
-					hidden: projList.length === 0,
+					hidden: false,
 					items: projList.map((p) => ({
 						id: p.id,
 						hidden: false,
@@ -1047,7 +1144,7 @@ export function GuidedStoryRoute() {
 				education: {
 					title: "Education",
 					columns: 1,
-					hidden: eduList.length === 0,
+					hidden: false,
 					items: eduList.map((e) => ({
 						id: e.id,
 						hidden: false,
@@ -1065,7 +1162,7 @@ export function GuidedStoryRoute() {
 				volunteer: {
 					title: "Volunteering & Activities",
 					columns: 1,
-					hidden: volList.length === 0,
+					hidden: false,
 					items: volList.map((v) => ({
 						id: v.id,
 						hidden: false,
@@ -1080,7 +1177,7 @@ export function GuidedStoryRoute() {
 				skills: {
 					title: "Skills",
 					columns: 1,
-					hidden: skillsList.length === 0,
+					hidden: false,
 					items: skillsList.map((skill, idx) => ({
 						id: `skill_${idx}`,
 						hidden: false,
@@ -1183,14 +1280,6 @@ export function GuidedStoryRoute() {
 		selectedTemplate,
 	]);
 
-	// Automatically generate and update professional summary using verified experiences and target role
-	useEffect(() => {
-		if (isEditingSummary && professionalSummary) return; // don't override manual edits in progress
-
-		const autoSummary = generateProfessionalSummary(outlineEntries, targetRole);
-		setProfessionalSummary(autoSummary);
-	}, [outlineEntries, targetRole, isEditingSummary]);
-
 	// Save outline entries to localStorage
 	useEffect(() => {
 		try {
@@ -1269,7 +1358,7 @@ export function GuidedStoryRoute() {
 			},
 			summary: {
 				...defaultResumeData.summary,
-				hidden: !professionalSummary,
+				hidden: false,
 				content: professionalSummary ? `<p>${professionalSummary}</p>` : "",
 			},
 			sections: {
@@ -1277,7 +1366,7 @@ export function GuidedStoryRoute() {
 				experience: {
 					title: "Experience",
 					columns: 1,
-					hidden: workList.length === 0,
+					hidden: false,
 					items: workList.map((w) => ({
 						id: w.id,
 						hidden: false,
@@ -1292,7 +1381,7 @@ export function GuidedStoryRoute() {
 				projects: {
 					title: "Projects",
 					columns: 1,
-					hidden: projList.length === 0,
+					hidden: false,
 					items: projList.map((p) => ({
 						id: p.id,
 						hidden: false,
@@ -1306,7 +1395,7 @@ export function GuidedStoryRoute() {
 				education: {
 					title: "Education",
 					columns: 1,
-					hidden: eduList.length === 0,
+					hidden: false,
 					items: eduList.map((e) => ({
 						id: e.id,
 						hidden: false,
@@ -1324,7 +1413,7 @@ export function GuidedStoryRoute() {
 				skills: {
 					title: "Skills",
 					columns: 1,
-					hidden: skillsList.length === 0,
+					hidden: false,
 					items: skillsList.map((skill, idx) => ({
 						id: `skill_${idx}`,
 						hidden: false,
@@ -1339,7 +1428,7 @@ export function GuidedStoryRoute() {
 				volunteer: {
 					title: "Volunteering & Activities",
 					columns: 1,
-					hidden: volList.length === 0,
+					hidden: false,
 					items: volList.map((v) => ({
 						id: v.id,
 						hidden: false,
@@ -1795,12 +1884,17 @@ export function GuidedStoryRoute() {
 		const safeTitle = targetEntry?.title?.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim() || targetRole || "Experience";
 
 		try {
-			// Extract 2 to 4 distinct topics/items from the answer via backend /api/openapi/ai/story-to-bullet-points
+			// Extract distinct topics/items via backend /api/openapi/ai/story-to-bullet-points
 			const extracted = await extractTopicsFromStory(
 				safeTitle,
 				safeOrg,
 				trimmed
 			);
+
+			if (!extracted || extracted.length === 0) {
+				toast.error("No points were returned from the backend AI service.");
+				return;
+			}
 
 			const topicItems = extracted.map((txt, idx) => ({
 				id: `topic_${Date.now()}_${idx}`,
@@ -1824,11 +1918,7 @@ export function GuidedStoryRoute() {
 			speakText(`Here's what I heard. ${topicItems.length} things from ${orgName}. Each one can become a bullet.`);
 		} catch (err) {
 			console.warn("Failed to extract topics:", err);
-			// Fallback: create basic items
-			setExtractedTopics([
-				{ id: "1", text: trimmed.slice(0, 30), selected: true }
-			]);
-			setStoriesViewMode("checklist");
+			toast.error("Could not extract points from backend AI service. Please try again.");
 		} finally {
 			setIsExtractingTopics(false);
 		}
@@ -1897,7 +1987,7 @@ export function GuidedStoryRoute() {
 			);
 			setCurrentTopicQuestion(nextQ);
 			setIsLoadingTopicQuestion(false);
-			speakText(nextQ);
+			if (nextQ) speakText(nextQ);
 			toast.info(`Skipped point (${nextIdx} of ${selected.length}). Next: ${nextTopic.text}`);
 		} else {
 			toast.info("All points explored! Returning to overview.");
@@ -1929,7 +2019,7 @@ export function GuidedStoryRoute() {
 
 		setCurrentTopicQuestion(q);
 		setIsLoadingTopicQuestion(false);
-		speakText(q);
+		if (q) speakText(q);
 	};
 
 	// Save answer for a specific topic in the drilldown sequence
@@ -1950,15 +2040,27 @@ export function GuidedStoryRoute() {
 
 		let bullet = "";
 		try {
+			const activeId = await ensureBackendResumeId();
 			const bullets = await generateBulletsWithDeepSeek(
 				currentTopic ? currentTopic.text : targetEntry.title,
 				targetEntry.organization,
 				trimmed,
-				targetEntry.title
+				targetEntry.title,
+				{
+					resumeId: activeId,
+					category: targetEntry.category,
+				}
 			);
-			bullet = bullets[0] || trimmed;
-		} catch {
-			bullet = trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+			bullet = bullets[0] || "";
+		} catch (err) {
+			console.warn("Backend bullet generation failed:", err);
+			bullet = "";
+		}
+
+		if (!bullet) {
+			setIsSubmittingAnswer(false);
+			toast.error("Bullet generation API is unavailable for this section. Answer was not generated.");
+			return;
 		}
 
 		// Add bullet to the outline entry
@@ -2026,7 +2128,7 @@ export function GuidedStoryRoute() {
 			);
 			setCurrentTopicQuestion(nextQ);
 			setIsLoadingTopicQuestion(false);
-			speakText(nextQ);
+			if (nextQ) speakText(nextQ);
 		} else {
 			// All topics explored for this entry
 			toast.success("All points explored! Returning to overview.");
@@ -2045,24 +2147,27 @@ export function GuidedStoryRoute() {
 		let newPoints: string[] = [];
 
 		try {
-			// Leverage DeepSeek API if configured, with graceful local heuristic fallback
+			// Call backend AI API only; do not generate fallback answers when API call is not done
+			const activeId = await ensureBackendResumeId();
 			newPoints = await generateBulletsWithDeepSeek(
 				targetEntry?.title || "Role",
 				targetEntry?.organization,
 				trimmed,
-				targetEntry?.description || ""
+				targetEntry?.description || "",
+				{
+					resumeId: activeId,
+					category: targetEntry?.category,
+				}
 			);
 		} catch (err) {
-			console.warn("AI generation failed, using local point parser:", err);
-			const pointsFromAnswer = trimmed
-				.split(/(?:\r?\n)+|(?<=[.!?])\s+|;\s*|(?:\s+and\s+(?:also|additionally|helped|supported)\s+)/i)
-				.map((s) => s.trim())
-				.filter((s) => s.length > 5)
-				.map((pt) => {
-					const clean = pt.replace(/[.,;]+$/, "").trim();
-					return clean.charAt(0).toUpperCase() + clean.slice(1);
-				});
-			newPoints = pointsFromAnswer.length > 0 ? pointsFromAnswer : [trimmed.charAt(0).toUpperCase() + trimmed.slice(1)];
+			console.warn("Backend bullet generation failed:", err);
+			newPoints = [];
+		}
+
+		if (newPoints.length === 0) {
+			setIsSubmittingAnswer(false);
+			toast.error("Bullet generation API is unavailable for this section. Answer was not generated.");
+			return;
 		}
 
 		// Update outline entry dynamically (cap at at most 3-4 concise, non-repetitive points total per experience)
@@ -4556,7 +4661,9 @@ export function GuidedStoryRoute() {
 												{/* Focused Question for this specific extracted point */}
 												<div className="space-y-1.5">
 													<h3 className="text-xl sm:text-2xl font-bold text-white tracking-tight leading-snug">
-														{isLoadingTopicQuestion ? "Zoe is crafting a question..." : currentTopicQuestion}
+														{isLoadingTopicQuestion
+															? "Zoe is crafting a question..."
+															: currentTopicQuestion || (currentTopic ? `Tell us about: ${currentTopic.text}` : "Tell us about this work")}
 													</h3>
 													<p className="text-xs text-slate-400">
 														Focus on your specific role, challenge, tools used, or outcome. Zoe will draft the resume bullet.
@@ -5443,9 +5550,11 @@ export function GuidedStoryRoute() {
 											</label>
 											<input
 												type="tel"
+												inputMode="numeric"
+												maxLength={10}
 												value={contactPhone}
-												onChange={(e) => setContactPhone(e.target.value)}
-												placeholder="e.g. +91 98765 43210"
+												onChange={(e) => setContactPhone(sanitizePhoneInput(e.target.value))}
+												placeholder="e.g. 9876543210"
 												className={`w-full rounded-xl border ${contactPhone && getPhoneValidationError(contactPhone) ? "border-rose-500 focus:border-rose-500" : "border-slate-800/90 focus:border-emerald-500"} bg-[#040810] px-4 py-3 text-sm text-white placeholder-slate-500 focus:outline-none transition-colors`}
 											/>
 											{contactPhone && getPhoneValidationError(contactPhone) && (
@@ -5605,19 +5714,17 @@ export function GuidedStoryRoute() {
 										<textarea
 											rows={5}
 											value={professionalSummary}
-											onChange={(e) => setProfessionalSummary(e.target.value)}
+											onChange={(e) => {
+												setProfessionalSummary(e.target.value);
+												setHasUserEditedSummary(Boolean(e.target.value.trim()));
+											}}
 											placeholder="A brief 2–3 sentence overview highlighting your core strengths and domain experience..."
 											className="w-full rounded-xl border border-slate-800/90 bg-[#040810] p-4 text-xs text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none resize-none leading-relaxed"
 										/>
 										<div className="flex items-center justify-between">
 											<button
 												type="button"
-												onClick={() => {
-													// Trigger re-generation
-													const generated = generateProfessionalSummary(outlineEntries, targetRole);
-													setProfessionalSummary(generated);
-													toast.success("Summary regenerated from experiences!");
-												}}
+												onClick={handleGenerateSummaryWithAI}
 												className="inline-flex items-center gap-1.5 text-xs text-emerald-400 hover:text-emerald-300 font-semibold cursor-pointer"
 											>
 												<Sparkles className="size-3.5" />
@@ -5684,12 +5791,7 @@ export function GuidedStoryRoute() {
 										</div>
 										<button
 											type="button"
-											onClick={() => {
-												const freshSummary = generateProfessionalSummary(outlineEntries, targetRole);
-												setProfessionalSummary(freshSummary);
-												handleSaveProgress();
-												toast.success("Summary generated from all resume details!");
-											}}
+											onClick={handleGenerateSummaryWithAI}
 											className="inline-flex items-center gap-1.5 text-xs text-emerald-300 hover:text-white font-semibold cursor-pointer"
 										>
 											<Sparkles className="size-3" />
@@ -6238,125 +6340,270 @@ export function GuidedStoryRoute() {
 									}
 								})();
 
-								// Shared Sub-renderers
+								// Helpers for inline editing directly inside THE OUTPUT preview
+								const updateEntryField = (entryId: string, patch: Partial<OutlineEntry>) => {
+									setOutlineEntries((prev) =>
+										prev.map((item) => (item.id === entryId ? { ...item, ...patch } : item))
+									);
+								};
+
+								const updateEntryBullet = (entryId: string, bulletIdx: number, nextValue: string) => {
+									setOutlineEntries((prev) =>
+										prev.map((item) => {
+											if (item.id !== entryId) return item;
+											const nextPoints = [...(item.points || [])];
+											nextPoints[bulletIdx] = nextValue;
+											return { ...item, points: nextPoints };
+										})
+									);
+								};
+
+								const addQuickInlineEntry = (category: OutlineCategory, defaultTitle: string) => {
+									const newId = `${category}_${Date.now()}`;
+									setOutlineEntries((prev) => [
+										...prev,
+										{
+											id: newId,
+											category,
+											title: defaultTitle,
+											organization: "",
+											dates: "",
+											points: [],
+										},
+									]);
+								};
+
+								// Shared Sub-renderers with click-to-edit + screen-only placeholders (hidden on print)
 								const renderExperienceBlock = () => {
 									const works = outlineEntries.filter((e) => e.category === "work");
-									if (works.length === 0) return null;
 									return (
-										<div className="space-y-2.5">
+										<div className={cn("space-y-2.5", works.length === 0 && "print:hidden")}>
 											<div className="flex items-center justify-between border-b border-slate-200 pb-1">
 												<span className={cn("text-[10px] font-mono tracking-widest uppercase", palette.sectionHeader)}>
 													EXPERIENCE
 												</span>
 											</div>
-											{works.map((w) => (
-												<div key={w.id} className="space-y-1">
+											{works.length === 0 ? (
+												<div
+													onClick={() => addQuickInlineEntry("work", "")}
+													className="rounded-lg border border-dashed border-slate-300/90 bg-white/50 p-2.5 space-y-1 text-slate-400 cursor-pointer hover:border-slate-400 hover:bg-white/80 transition-colors"
+													title="Click to add work experience"
+												>
 													<div className="flex items-baseline justify-between gap-2">
-														<div className="text-xs font-bold text-slate-950">
-															{w.title}
-														</div>
-														{w.dates && (
-															<div className="text-[10px] text-slate-500 font-medium whitespace-nowrap">
-																{w.dates}
+														<span className="text-[11px] font-semibold text-slate-500">Job Title / Role</span>
+														<span className="text-[10px]">Dates</span>
+													</div>
+													<div className="text-[10px] italic">Company Name · Organization</div>
+													<div className="text-[10px]">• Click to add experience and edit inline</div>
+												</div>
+											) : (
+												works.map((w) => (
+													<div key={w.id} className="space-y-1">
+														<div className="flex items-baseline justify-between gap-2">
+															<div className="text-xs font-bold text-slate-950 flex-1 min-w-0">
+																<InlineEditableText
+																	singleLine
+																	value={w.title}
+																	placeholder="Job Title / Role"
+																	placeholderClassName="before:text-slate-400"
+																	onChange={(val) => updateEntryField(w.id, { title: val })}
+																/>
 															</div>
+															<div className={cn("text-[10px] text-slate-500 font-medium whitespace-nowrap", !w.dates && "print:hidden")}>
+																<InlineEditableText
+																	singleLine
+																	value={w.dates || ""}
+																	placeholder="Dates"
+																	placeholderClassName="before:text-slate-400"
+																	onChange={(val) => updateEntryField(w.id, { dates: val })}
+																/>
+															</div>
+														</div>
+														<div className={cn("text-[11px] font-semibold", palette.primaryText, !w.organization && "print:hidden")}>
+															<InlineEditableText
+																singleLine
+																value={w.organization || ""}
+																placeholder="Company Name"
+																placeholderClassName="before:text-slate-400 font-normal italic"
+																onChange={(val) => updateEntryField(w.id, { organization: val })}
+															/>
+														</div>
+														{w.points && w.points.length > 0 ? (
+															<ul className="space-y-1 pt-0.5">
+																{w.points.map((pt, pIdx) => (
+																	<li key={pIdx} className="text-[11px] text-slate-700 leading-relaxed flex items-start gap-1.5">
+																		<span className={cn("text-xs leading-none shrink-0 mt-0.5", palette.bulletDot)}>•</span>
+																		<InlineEditableText
+																			value={pt}
+																			placeholder="Edit bullet point..."
+																			placeholderClassName="before:text-slate-400"
+																			className="flex-1"
+																			onChange={(val) => updateEntryBullet(w.id, pIdx, val)}
+																		/>
+																	</li>
+																))}
+															</ul>
+														) : (
+															<p className={cn("text-[11px] text-slate-700 leading-relaxed pt-0.5", !w.description?.trim() && "print:hidden")}>
+																<InlineEditableText
+																	value={w.description || ""}
+																	placeholder="• Click to add role description or bullet points..."
+																	placeholderClassName="before:text-slate-400 italic text-[10px]"
+																	className="block w-full"
+																	onChange={(val) => updateEntryField(w.id, { description: val })}
+																/>
+															</p>
 														)}
 													</div>
-													{w.organization && (
-														<div className={cn("text-[11px] font-semibold", palette.primaryText)}>
-															{w.organization}
-														</div>
-													)}
-													{w.points && w.points.length > 0 && (
-														<ul className="space-y-1 pt-0.5">
-															{w.points.map((pt, pIdx) => (
-																<li key={pIdx} className="text-[11px] text-slate-700 leading-relaxed flex items-start gap-1.5">
-																	<span className={cn("text-xs leading-none shrink-0", palette.bulletDot)}>•</span>
-																	<span>{pt}</span>
-																</li>
-															))}
-														</ul>
-													)}
-												</div>
-											))}
+												))
+											)}
 										</div>
 									);
 								};
 
 								const renderProjectsBlock = () => {
 									const projs = outlineEntries.filter((e) => e.category === "projects" || e.category === "volunteer");
-									if (projs.length === 0) return null;
 									return (
-										<div className="space-y-2.5">
+										<div className={cn("space-y-2.5", projs.length === 0 && "print:hidden")}>
 											<div className="flex items-center justify-between border-b border-slate-200 pb-1">
 												<span className={cn("text-[10px] font-mono tracking-widest uppercase", palette.sectionHeader)}>
 													PROJECTS & ACTIVITIES
 												</span>
 											</div>
-											{projs.map((p) => (
-												<div key={p.id} className="space-y-1">
-													<div className="flex items-baseline justify-between gap-2">
-														<div className="text-xs font-bold text-slate-950">
-															{p.title}
-														</div>
-														{p.dates && (
-															<div className="text-[10px] text-slate-500 font-medium whitespace-nowrap">
-																{p.dates}
+											{projs.length === 0 ? (
+												<div
+													onClick={() => addQuickInlineEntry("projects", "")}
+													className="rounded-lg border border-dashed border-slate-300/90 bg-white/50 p-2.5 space-y-1 text-slate-400 cursor-pointer hover:border-slate-400 hover:bg-white/80 transition-colors"
+													title="Click to add project"
+												>
+													<div className="text-[11px] font-semibold text-slate-500">Project or Activity Name</div>
+													<div className="text-[10px]">• Click to add project and edit inline</div>
+												</div>
+											) : (
+												projs.map((p) => (
+													<div key={p.id} className="space-y-1">
+														<div className="flex items-baseline justify-between gap-2">
+															<div className="text-xs font-bold text-slate-950 flex-1 min-w-0">
+																<InlineEditableText
+																	singleLine
+																	value={p.title}
+																	placeholder="Project Name"
+																	placeholderClassName="before:text-slate-400"
+																	onChange={(val) => updateEntryField(p.id, { title: val })}
+																/>
 															</div>
+															<div className={cn("text-[10px] text-slate-500 font-medium whitespace-nowrap", !p.dates && "print:hidden")}>
+																<InlineEditableText
+																	singleLine
+																	value={p.dates || ""}
+																	placeholder="Dates"
+																	placeholderClassName="before:text-slate-400"
+																	onChange={(val) => updateEntryField(p.id, { dates: val })}
+																/>
+															</div>
+														</div>
+														<div className={cn("text-[10px] text-slate-500 font-medium", !p.organization && "print:hidden")}>
+															<InlineEditableText
+																singleLine
+																value={p.organization || ""}
+																placeholder="Role / Tech Stack"
+																placeholderClassName="before:text-slate-400 italic"
+																onChange={(val) => updateEntryField(p.id, { organization: val })}
+															/>
+														</div>
+														{p.points && p.points.length > 0 ? (
+															<ul className="space-y-1 pt-0.5">
+																{p.points.map((pt, pIdx) => (
+																	<li key={pIdx} className="text-[11px] text-slate-700 leading-relaxed flex items-start gap-1.5">
+																		<span className={cn("text-xs leading-none shrink-0 mt-0.5", palette.bulletDot)}>•</span>
+																		<InlineEditableText
+																			value={pt}
+																			placeholder="Edit bullet point..."
+																			placeholderClassName="before:text-slate-400"
+																			className="flex-1"
+																			onChange={(val) => updateEntryBullet(p.id, pIdx, val)}
+																		/>
+																	</li>
+																))}
+															</ul>
+														) : (
+															<p className={cn("text-[11px] text-slate-700 leading-relaxed pt-0.5", !p.description?.trim() && "print:hidden")}>
+																<InlineEditableText
+																	value={p.description || ""}
+																	placeholder="• Click to add project highlights..."
+																	placeholderClassName="before:text-slate-400 italic text-[10px]"
+																	className="block w-full"
+																	onChange={(val) => updateEntryField(p.id, { description: val })}
+																/>
+															</p>
 														)}
 													</div>
-													{p.organization && (
-														<div className="text-[10px] text-slate-500 font-medium">
-															{p.organization}
-														</div>
-													)}
-													{p.points && p.points.length > 0 && (
-														<ul className="space-y-1 pt-0.5">
-															{p.points.map((pt, pIdx) => (
-																<li key={pIdx} className="text-[11px] text-slate-700 leading-relaxed flex items-start gap-1.5">
-																	<span className={cn("text-xs leading-none shrink-0", palette.bulletDot)}>•</span>
-																	<span>{pt}</span>
-																</li>
-															))}
-														</ul>
-													)}
-												</div>
-											))}
+												))
+											)}
 										</div>
 									);
 								};
 
 								const renderEducationBlock = () => {
 									const edus = outlineEntries.filter((e) => e.category === "education");
-									if (edus.length === 0) return null;
 									return (
-										<div className="space-y-2">
+										<div className={cn("space-y-2", edus.length === 0 && "print:hidden")}>
 											<div className="flex items-center justify-between border-b border-slate-200 pb-1">
 												<span className={cn("text-[10px] font-mono tracking-widest uppercase", palette.sectionHeader)}>
 													EDUCATION
 												</span>
 											</div>
-											<div className="space-y-2">
-												{edus.map((edu) => (
-													<div key={edu.id} className="space-y-0.5">
-														<div className="text-xs font-bold text-slate-950">
-															{edu.title}
-														</div>
-														{(edu.organization || edu.dates) && (
-															<div className="text-[10px] text-slate-500 font-medium">
-																{[edu.organization, edu.dates].filter(Boolean).join(" · ")}
+											{edus.length === 0 ? (
+												<div
+													onClick={() => addQuickInlineEntry("education", "")}
+													className="rounded-lg border border-dashed border-slate-300/90 bg-white/50 p-2 space-y-0.5 text-slate-400 cursor-pointer hover:border-slate-400 hover:bg-white/80 transition-colors"
+													title="Click to add education"
+												>
+													<div className="text-[11px] font-semibold text-slate-500">Degree / Program</div>
+													<div className="text-[10px] italic">University / School · Year</div>
+												</div>
+											) : (
+												<div className="space-y-2">
+													{edus.map((edu) => (
+														<div key={edu.id} className="space-y-0.5">
+															<div className="text-xs font-bold text-slate-950">
+																<InlineEditableText
+																	singleLine
+																	value={edu.title}
+																	placeholder="Degree / Program"
+																	placeholderClassName="before:text-slate-400"
+																	onChange={(val) => updateEntryField(edu.id, { title: val })}
+																/>
 															</div>
-														)}
-													</div>
-												))}
-											</div>
+															<div className="flex flex-wrap items-center gap-1 text-[10px] text-slate-500 font-medium">
+																<InlineEditableText
+																	singleLine
+																	value={edu.organization || ""}
+																	placeholder="University / School"
+																	placeholderClassName="before:text-slate-400 italic"
+																	onChange={(val) => updateEntryField(edu.id, { organization: val })}
+																/>
+																<span className={cn((!edu.organization || !edu.dates) && "print:hidden")}>·</span>
+																<InlineEditableText
+																	singleLine
+																	value={edu.dates || ""}
+																	placeholder="Year"
+																	placeholderClassName="before:text-slate-400 italic"
+																	onChange={(val) => updateEntryField(edu.id, { dates: val })}
+																/>
+															</div>
+														</div>
+													))}
+												</div>
+											)}
 										</div>
 									);
 								};
 
 								const renderSkillsBlock = () => {
-									if (!skillsList || skillsList.length === 0) return null;
+									const hasSkills = Boolean(skillsList && skillsList.length > 0);
 									return (
-										<div className="space-y-2">
+										<div className={cn("space-y-2", !hasSkills && "print:hidden")}>
 											<div className="flex items-center justify-between border-b border-slate-200 pb-1">
 												<span className={cn("text-[10px] font-mono tracking-widest uppercase", palette.sectionHeader)}>
 													SKILLS
@@ -6368,42 +6615,103 @@ export function GuidedStoryRoute() {
 														key={sIdx}
 														className={cn("px-2 py-0.5 rounded text-[10px] font-medium border", palette.badgeBg)}
 													>
-														{skill}
+														<InlineEditableText
+															singleLine
+															value={skill}
+															placeholder="Skill"
+															placeholderClassName="before:text-slate-400"
+															onChange={(val) => {
+																const trimmed = val.trim();
+																setSkillsList((prev) => {
+																	if (!trimmed) {
+																		return prev.filter((_, idx) => idx !== sIdx);
+																	}
+																	return prev.map((s, idx) => (idx === sIdx ? val : s));
+																});
+															}}
+														/>
 													</span>
 												))}
+												<span className="px-2 py-0.5 rounded text-[10px] font-medium border border-dashed border-slate-300 text-slate-500 bg-white/50 print:hidden">
+													<InlineEditableText
+														singleLine
+														value=""
+														placeholder={hasSkills ? "+ Add skill" : "Add Skill (type here)"}
+														placeholderClassName="before:text-slate-400 italic"
+														onChange={(val) => {
+															const items = val.split(",").map((s) => s.trim()).filter(Boolean);
+															if (items.length > 0) {
+																setSkillsList((prev) => Array.from(new Set([...prev, ...items])));
+															}
+														}}
+													/>
+												</span>
 											</div>
 										</div>
 									);
 								};
 
-								const renderContactItems = () => {
-									if (!contactEmail && !contactPhone && !contactLocation && !contactLinks) {
-										return null;
-									}
+								const renderContactItems = (darkBg: boolean = false) => {
+									const textCls = darkBg ? "text-[11px] text-white/85" : "text-[11px] text-slate-600 font-medium";
+									const phCls = darkBg ? "before:text-white/55 italic" : "before:text-slate-400 italic";
+									const sepCls = darkBg ? "text-white/40" : "text-slate-300";
 									return (
-										<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-600 font-medium pt-0.5">
-											{contactEmail && <span>{contactEmail}</span>}
-											{contactPhone && (
-												<>
-													{contactEmail && <span className="text-slate-300">·</span>}
-													<span>{contactPhone}</span>
-												</>
-											)}
-											{contactLocation && (
-												<>
-													{(contactEmail || contactPhone) && <span className="text-slate-300">·</span>}
-													<span>{contactLocation}</span>
-												</>
-											)}
-											{contactLinks && (
-												<>
-													{(contactEmail || contactPhone || contactLocation) && <span className="text-slate-300">·</span>}
-													<span>{contactLinks}</span>
-												</>
-											)}
+										<div className={cn("flex flex-wrap items-center gap-x-2 gap-y-1 pt-0.5", textCls)}>
+											<InlineEditableText
+												singleLine
+												value={contactEmail}
+												placeholder="email@example.com"
+												placeholderClassName={phCls}
+												onChange={setContactEmail}
+											/>
+											<span className={cn(sepCls, (!contactEmail || !contactPhone) && "print:hidden")}>·</span>
+											<InlineEditableText
+												singleLine
+												digitsOnly
+												maxDigits={10}
+												value={contactPhone}
+												placeholder="9876543210"
+												placeholderClassName={phCls}
+												onChange={(val) => setContactPhone(sanitizePhoneInput(val))}
+											/>
+											<span className={cn(sepCls, (!contactLocation && !contactLinks) && "print:hidden")}>·</span>
+											<InlineEditableText
+												singleLine
+												value={contactLocation}
+												placeholder="City, Country"
+												placeholderClassName={phCls}
+												onChange={setContactLocation}
+											/>
+											<span className={cn(sepCls, !contactLinks && "print:hidden")}>·</span>
+											<InlineEditableText
+												singleLine
+												value={contactLinks}
+												placeholder="linkedin.com/in/you"
+												placeholderClassName={phCls}
+												onChange={setContactLinks}
+											/>
 										</div>
 									);
 								};
+
+								const renderEditableSummary = (extraClassName?: string, italicQuote?: boolean) => (
+									<div className={cn(!professionalSummary && "print:hidden", extraClassName)}>
+										<InlineEditableText
+											value={professionalSummary}
+											placeholder="Professional Summary — Click here to write or edit a concise 2–3 line overview..."
+											placeholderClassName="before:text-slate-400 italic"
+											className={cn(
+												"block w-full text-[11px] text-slate-700 leading-relaxed",
+												italicQuote && "italic border-l-2 border-slate-300 pl-3",
+												!professionalSummary && "rounded-lg border border-dashed border-slate-300/90 bg-white/50 px-3 py-2 text-[10px]"
+											)}
+											onChange={(val) => {
+												setProfessionalSummary(val);
+												setHasUserEditedSummary(Boolean(val.trim()));
+											}}
+										/>
+									</div>
+								);
 
 								return (
 									<div
@@ -6429,37 +6737,27 @@ export function GuidedStoryRoute() {
 												<div className={cn("p-6 text-white", palette.primaryBg)}>
 													<div className="flex items-start justify-between gap-4">
 														<div className="space-y-1">
-															{fullName && (
-																<h2 className={cn("text-2xl sm:text-3xl font-extrabold tracking-tight", palette.headerFont)}>
-																	{fullName}
-																</h2>
-															)}
-															{targetRole && (
-																<p className="text-xs font-semibold text-white/90">
-																	{targetRole}
-																</p>
-															)}
-															<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-white/80 pt-1">
-																{contactEmail && <span>{contactEmail}</span>}
-																{contactPhone && (
-																	<>
-																		{contactEmail && <span className="text-white/40">·</span>}
-																		<span>{contactPhone}</span>
-																	</>
-																)}
-																{contactLocation && (
-																	<>
-																		{(contactEmail || contactPhone) && <span className="text-white/40">·</span>}
-																		<span>{contactLocation}</span>
-																	</>
-																)}
-																{contactLinks && (
-																	<>
-																		{(contactEmail || contactPhone || contactLocation) && <span className="text-white/40">·</span>}
-																		<span>{contactLinks}</span>
-																	</>
-																)}
-															</div>
+															<h2 className={cn("text-2xl sm:text-3xl font-extrabold tracking-tight", !fullName && "print:hidden", palette.headerFont)}>
+																<InlineEditableText
+																	value={fullName}
+																	onChange={setFullName}
+																	placeholder="Your Full Name"
+																	placeholderClassName="before:text-white/55 italic"
+																	singleLine
+																	className="hover:bg-white/10 focus:bg-white/15"
+																/>
+															</h2>
+															<p className={cn("text-xs font-semibold text-white/90", !targetRole && "print:hidden")}>
+																<InlineEditableText
+																	value={targetRole}
+																	onChange={setTargetRole}
+																	placeholder="Target Job Title"
+																	placeholderClassName="before:text-white/55 italic font-medium"
+																	singleLine
+																	className="hover:bg-white/10 focus:bg-white/15"
+																/>
+															</p>
+															{renderContactItems(true)}
 														</div>
 														{showPicture && pictureUrl && (
 															<img
@@ -6474,11 +6772,7 @@ export function GuidedStoryRoute() {
 													</div>
 												</div>
 												<div className="p-6 pt-0 space-y-4">
-													{professionalSummary && (
-														<p className="text-[11px] text-slate-700 leading-relaxed italic border-l-2 border-slate-300 pl-3">
-															"{professionalSummary}"
-														</p>
-													)}
+													{renderEditableSummary(undefined, true)}
 													{renderExperienceBlock()}
 													{renderProjectsBlock()}
 													{renderEducationBlock()}
@@ -6504,44 +6798,78 @@ export function GuidedStoryRoute() {
 															/>
 														</div>
 													)}
-													{(contactEmail || contactPhone || contactLocation || contactLinks) && (
-														<div className="space-y-1">
-															<span className={cn("text-[10px] font-mono tracking-widest uppercase block", palette.sectionHeader)}>
-																CONTACT
-															</span>
-															<div className="space-y-1 text-[11px] text-slate-700">
-																{contactEmail && <div className="break-all">{contactEmail}</div>}
-																{contactPhone && <div>{contactPhone}</div>}
-																{contactLocation && <div>{contactLocation}</div>}
-																{contactLinks && <div className="break-all">{contactLinks}</div>}
+													<div className={cn("space-y-1", !(contactEmail || contactPhone || contactLocation || contactLinks) && "print:hidden")}>
+														<span className={cn("text-[10px] font-mono tracking-widest uppercase block", palette.sectionHeader)}>
+															CONTACT
+														</span>
+														<div className="space-y-1 text-[11px] text-slate-700">
+															<div className={cn("break-all", !contactEmail && "print:hidden")}>
+																<InlineEditableText
+																	value={contactEmail}
+																	onChange={setContactEmail}
+																	placeholder="email@example.com"
+																	placeholderClassName="before:text-slate-400 italic"
+																	singleLine
+																/>
+															</div>
+															<div className={cn(!contactPhone && "print:hidden")}>
+																<InlineEditableText
+																	value={contactPhone}
+																	onChange={(val) => setContactPhone(sanitizePhoneInput(val))}
+																	placeholder="9876543210"
+																	placeholderClassName="before:text-slate-400 italic"
+																	singleLine
+																	digitsOnly
+																	maxDigits={10}
+																/>
+															</div>
+															<div className={cn(!contactLocation && "print:hidden")}>
+																<InlineEditableText
+																	value={contactLocation}
+																	onChange={setContactLocation}
+																	placeholder="City, Country"
+																	placeholderClassName="before:text-slate-400 italic"
+																	singleLine
+																/>
+															</div>
+															<div className={cn("break-all", !contactLinks && "print:hidden")}>
+																<InlineEditableText
+																	value={contactLinks}
+																	onChange={setContactLinks}
+																	placeholder="linkedin.com/in/you"
+																	placeholderClassName="before:text-slate-400 italic"
+																	singleLine
+																/>
 															</div>
 														</div>
-													)}
+													</div>
 													{renderSkillsBlock()}
 													{renderEducationBlock()}
 												</div>
 
 												{/* Main Body */}
 												<div className="sm:w-[64%] p-5 sm:p-6 space-y-4">
-													{(fullName || targetRole || professionalSummary) && (
-														<div className="space-y-1 pb-2 border-b border-slate-200">
-															{fullName && (
-																<h2 className={cn("text-2xl font-extrabold tracking-tight text-slate-950", palette.headerFont)}>
-																	{fullName}
-																</h2>
-															)}
-															{targetRole && (
-																<p className={cn("text-xs font-semibold", palette.primaryText)}>
-																	{targetRole}
-																</p>
-															)}
-															{professionalSummary && (
-																<p className="text-[11px] text-slate-700 pt-1.5 leading-relaxed">
-																	{professionalSummary}
-																</p>
-															)}
-														</div>
-													)}
+													<div className="space-y-1 pb-2 border-b border-slate-200">
+														<h2 className={cn("text-2xl font-extrabold tracking-tight text-slate-950", !fullName && "print:hidden", palette.headerFont)}>
+															<InlineEditableText
+																value={fullName}
+																onChange={setFullName}
+																placeholder="Your Full Name"
+																placeholderClassName="before:text-slate-300"
+																singleLine
+															/>
+														</h2>
+														<p className={cn("text-xs font-semibold", palette.primaryText, !targetRole && "print:hidden")}>
+															<InlineEditableText
+																value={targetRole}
+																onChange={setTargetRole}
+																placeholder="Target Job Title"
+																placeholderClassName="before:text-slate-400 italic font-medium"
+																singleLine
+															/>
+														</p>
+														{renderEditableSummary("pt-1.5")}
+													</div>
 													{renderExperienceBlock()}
 													{renderProjectsBlock()}
 												</div>
@@ -6551,39 +6879,41 @@ export function GuidedStoryRoute() {
 										{/* 3. TWO-COLUMN RIGHT SIDEBAR LAYOUT (Chikorita / Leafish / Pikachu) */}
 										{isRightSidebar && (
 											<div className="p-5 sm:p-6 space-y-4">
-												{(fullName || targetRole || contactEmail || contactPhone || contactLocation || contactLinks || (showPicture && pictureUrl)) && (
-													<div className="flex items-start justify-between gap-4 pb-3 border-b border-slate-200">
-														<div className="space-y-1">
-															{fullName && (
-																<h2 className={cn("text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950", palette.headerFont)}>
-																	{fullName}
-																</h2>
-															)}
-															{targetRole && (
-																<p className={cn("text-xs font-bold", palette.primaryText)}>
-																	{targetRole}
-																</p>
-															)}
-															{renderContactItems()}
-														</div>
-														{showPicture && pictureUrl && (
-															<img
-																src={pictureUrl}
-																alt="Profile"
-																className={cn(
-																	"size-14 object-cover border-2 border-slate-300 shadow-sm shrink-0",
-																	pictureShape === "circle" ? "rounded-full" : pictureShape === "rounded" ? "rounded-xl" : "rounded-none"
-																)}
+												<div className="flex items-start justify-between gap-4 pb-3 border-b border-slate-200">
+													<div className="space-y-1">
+														<h2 className={cn("text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950", !fullName && "print:hidden", palette.headerFont)}>
+															<InlineEditableText
+																value={fullName}
+																onChange={setFullName}
+																placeholder="Your Full Name"
+																placeholderClassName="before:text-slate-300"
+																singleLine
 															/>
-														)}
+														</h2>
+														<p className={cn("text-xs font-bold", palette.primaryText, !targetRole && "print:hidden")}>
+															<InlineEditableText
+																value={targetRole}
+																onChange={setTargetRole}
+																placeholder="Target Job Title"
+																placeholderClassName="before:text-slate-400 italic font-medium"
+																singleLine
+															/>
+														</p>
+														{renderContactItems()}
 													</div>
-												)}
+													{showPicture && pictureUrl && (
+														<img
+															src={pictureUrl}
+															alt="Profile"
+															className={cn(
+																"size-14 object-cover border-2 border-slate-300 shadow-sm shrink-0",
+																pictureShape === "circle" ? "rounded-full" : pictureShape === "rounded" ? "rounded-xl" : "rounded-none"
+															)}
+														/>
+													)}
+												</div>
 
-												{professionalSummary && (
-													<p className="text-[11px] text-slate-700 leading-relaxed italic">
-														{professionalSummary}
-													</p>
-												)}
+												{renderEditableSummary()}
 
 												<div className="grid grid-cols-1 sm:grid-cols-12 gap-5">
 													<div className="sm:col-span-8 space-y-4">
@@ -6602,40 +6932,42 @@ export function GuidedStoryRoute() {
 										{(isMinimalist || isHighContrast) && (
 											<div className="p-6 sm:p-7 space-y-5">
 												{/* Header */}
-												{(fullName || targetRole || (showPicture && pictureUrl) || professionalSummary || contactEmail || contactPhone || contactLocation || contactLinks) && (
-													<div className={cn("space-y-1.5 pb-3 border-b-2", palette.sidebarBorder || "border-slate-300")}>
-														<div className="flex items-start justify-between gap-4">
-															<div className="space-y-1">
-																{fullName && (
-																	<h2 className={cn("text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950", palette.headerFont)}>
-																		{fullName}
-																	</h2>
-																)}
-																{targetRole && (
-																	<p className={cn("text-xs font-bold", palette.primaryText)}>
-																		{targetRole}
-																	</p>
-																)}
-															</div>
-															{showPicture && pictureUrl && (
-																<img
-																	src={pictureUrl}
-																	alt="Profile"
-																	className={cn(
-																		"size-14 object-cover border border-slate-300 shadow-sm shrink-0",
-																		pictureShape === "circle" ? "rounded-full" : pictureShape === "rounded" ? "rounded-xl" : "rounded-none"
-																	)}
+												<div className={cn("space-y-1.5 pb-3 border-b-2", palette.sidebarBorder || "border-slate-300")}>
+													<div className="flex items-start justify-between gap-4">
+														<div className="space-y-1">
+															<h2 className={cn("text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950", !fullName && "print:hidden", palette.headerFont)}>
+																<InlineEditableText
+																	value={fullName}
+																	onChange={setFullName}
+																	placeholder="Your Full Name"
+																	placeholderClassName="before:text-slate-300"
+																	singleLine
 																/>
-															)}
-														</div>
-														{renderContactItems()}
-														{professionalSummary && (
-															<p className="text-[11px] text-slate-700 pt-1 leading-relaxed border-t border-slate-100">
-																{professionalSummary}
+															</h2>
+															<p className={cn("text-xs font-bold", palette.primaryText, !targetRole && "print:hidden")}>
+																<InlineEditableText
+																	value={targetRole}
+																	onChange={setTargetRole}
+																	placeholder="Target Job Title"
+																	placeholderClassName="before:text-slate-400 italic font-medium"
+																	singleLine
+																/>
 															</p>
+														</div>
+														{showPicture && pictureUrl && (
+															<img
+																src={pictureUrl}
+																alt="Profile"
+																className={cn(
+																	"size-14 object-cover border border-slate-300 shadow-sm shrink-0",
+																	pictureShape === "circle" ? "rounded-full" : pictureShape === "rounded" ? "rounded-xl" : "rounded-none"
+																)}
+															/>
 														)}
 													</div>
-												)}
+													{renderContactItems()}
+													{renderEditableSummary("pt-1 border-t border-slate-100")}
+												</div>
 
 												{renderExperienceBlock()}
 												{renderProjectsBlock()}

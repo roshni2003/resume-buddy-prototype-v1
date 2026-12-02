@@ -10,7 +10,10 @@ export type PaginatedLayout = {
 	isOverflowing: boolean;
 };
 
-export const useResumePagination = (measurements: Record<string, number>): PaginatedLayout => {
+export const useResumePagination = (
+	measurements: Record<string, number>,
+	showPlaceholders: boolean = false,
+): PaginatedLayout => {
 	const metadata = useResumeStore((state) => state.resume.data.metadata);
 	const sections = useResumeStore((state) => state.resume.data.sections);
 	const customSections = useResumeStore((state) => state.resume.data.customSections);
@@ -97,7 +100,23 @@ export const useResumePagination = (measurements: Record<string, number>): Pagin
 				}
 
 				const items = getSectionItems(sectionId);
-				if (items.length === 0) continue;
+				if (items.length === 0) {
+					const placeholderSections = ["profiles", "summary", "education", "experience", "projects", "skills", "volunteer"];
+					if (showPlaceholders && currentPageIndex === 0 && placeholderSections.includes(sectionId)) {
+						if (!pages[currentPageIndex]) {
+							pages[currentPageIndex] = {
+								fullWidth: isNoSidebarTemplate,
+								main: [],
+								sidebar: [],
+							};
+						}
+						if (!pages[currentPageIndex][columnName].includes(sectionId)) {
+							pages[currentPageIndex][columnName].push(sectionId);
+						}
+						currentHeight += 48 + gapY;
+					}
+					continue;
+				}
 
 				const itemIds = items.map((i: any) => i.id);
 				const totalMeasuredHeight = measurements[sectionId] || 0;
@@ -233,6 +252,9 @@ export const useResumePagination = (measurements: Record<string, number>): Pagin
 				allSections.add(secKey);
 			}
 		});
+		if (showPlaceholders) {
+			["profiles", "summary", "education", "experience", "projects", "skills"].forEach((s) => allSections.add(s));
+		}
 		customSections.forEach((c) => {
 			if (c.items && c.items.some((i) => !i.hidden)) {
 				allSections.add(c.id);
@@ -279,5 +301,5 @@ export const useResumePagination = (measurements: Record<string, number>): Pagin
 			itemDistribution,
 			isOverflowing,
 		};
-	}, [metadata, measurements, contentHeight, summary, sections, customSections, gapY]);
+	}, [metadata, measurements, contentHeight, summary, sections, customSections, gapY, showPlaceholders]);
 };

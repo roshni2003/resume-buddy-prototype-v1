@@ -29,7 +29,6 @@ import { defaultResumeData } from "@/schema/resume/data";
 import { templates } from "@/dialogs/resume/template/data";
 import type { Template } from "@/schema/templates";
 import { localResumeStore } from "@/utils/local-resumes";
-import { parseResumeWithGemini } from "@/utils/gemini-resume-parser";
 import {
 	isValidEmail,
 	isValidOptionalPhone,
@@ -39,6 +38,7 @@ import {
 	getNameValidationError,
 	getCharacterOnlyValidationError,
 	sanitizeToCharactersOnly,
+	sanitizePhoneInput,
 	getDatePeriodValidationError,
 } from "@/utils/validation";
 
@@ -304,61 +304,12 @@ function UploadRouteComponent() {
 					backendParsed = true;
 				}
 			} catch (backendErr) {
-				console.info("Backend resumeUpload unavailable or failed, attempting Gemini parser fallback:", backendErr);
+				console.warn("Backend resumeUpload failed:", backendErr);
+				throw backendErr;
 			}
 
-			// 2. Second attempt: if backend resumeUpload did not parse, try client-side Gemini parser if key exists
-			if (!backendParsed) {
-				const hasGeminiKey = Boolean(
-					(typeof window !== "undefined" && localStorage.getItem("resume_buddy_gemini_api_key")) ||
-					(import.meta.env.VITE_AI_API_KEY as string)
-				);
-
-				if (hasGeminiKey) {
-					try {
-						const geminiResult = await parseResumeWithGemini(file);
-						contact = geminiResult.contact;
-						skills = geminiResult.skills;
-						parsedEntries = geminiResult.entries as FoundEntry[];
-						backendParsed = true;
-					} catch (geminiErr) {
-						console.warn("Client Gemini parser failed:", geminiErr);
-					}
-				}
-			}
-
-			// 3. Third attempt: graceful offline local parser fallback
-			// If neither remote backend nor Gemini API key is available, don't block the user.
-			// Extract candidate name from filename, initialize empty sections for user to review & fill.
 			if (!backendParsed || !contact) {
-				const rawName = file.name
-					.replace(/\.[^/.]+$/, "")
-					.replace(/[-_]/g, " ")
-					.replace(/\bresume\b|\bcv\b/gi, "")
-					.trim();
-				const formattedName = rawName ? rawName.charAt(0).toUpperCase() + rawName.slice(1) : "Candidate Name";
-
-				contact = {
-					fullName: formattedName,
-					professionalTitle: "Software Developer",
-					email: "",
-					phone: "",
-					location: "",
-					links: "",
-					summary: "",
-				};
-				skills = [];
-				parsedEntries = [
-					{
-						id: `work_${Date.now()}_0`,
-						title: "Software Developer",
-						organization: "Company / Organization",
-						dates: "Recent",
-						category: "work",
-						description: "Talk through your responsibilities and projects with Zoe.",
-						points: [],
-					},
-				];
+				throw new Error("Resume parsing service did not return parsed resume data. Please try again.");
 			}
 
 			setProgressPercent(80);
@@ -424,14 +375,7 @@ function UploadRouteComponent() {
 				setUploadState("confirm_import");
 			}, 500);
 		} catch (e: any) {
-			const msg = e.message || "";
-			if (msg.includes("GEMINI_NO_API_KEY")) {
-				setUploadError(
-					"Resume upload requires either the backend parsing service or a Gemini API key. Please add VITE_AI_API_KEY=your_gemini_key in .env or check that your backend service is running."
-				);
-			} else {
-				setUploadError(msg || "Failed to parse document. Please check the format and try again.");
-			}
+			setUploadError(e.message || "Failed to parse document. Please check the format and try again.");
 			setUploadState("idle");
 		}
 	};
@@ -906,11 +850,13 @@ function UploadRouteComponent() {
 								<div className="space-y-1">
 									<label className="text-[11px] font-semibold text-slate-300">Phone · Optional</label>
 									<input
-										type="text"
+										type="tel"
+										inputMode="numeric"
+										maxLength={10}
 										value={confirmPhone}
-										onChange={(e) => setConfirmPhone(e.target.value)}
+										onChange={(e) => setConfirmPhone(sanitizePhoneInput(e.target.value))}
 										className={`w-full rounded-xl bg-[#060c15] border ${confirmPhone && getPhoneValidationError(confirmPhone) ? "border-rose-500 focus:border-rose-500" : "border-slate-800 focus:border-emerald-500"} text-white px-3.5 py-2 text-xs outline-none transition-colors`}
-										placeholder="+91 1234567890"
+										placeholder="9876543210"
 									/>
 									{confirmPhone && getPhoneValidationError(confirmPhone) && (
 										<p className="text-[11px] text-rose-400 mt-1">{getPhoneValidationError(confirmPhone)}</p>

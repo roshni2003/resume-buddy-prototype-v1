@@ -118,78 +118,7 @@ function MatchToJobRouteComponent() {
 		return { isValid: true };
 	};
 
-	// Helper to analyze resume data purely on the client side without backend APIs
-	const analyzeResumeDataLocally = (resumeData: any, targetRole: string, companyName: string, jdText: string): JDMatchResult => {
-		const basics = resumeData?.basics || {};
-		const sections = resumeData?.sections || {};
-		const summary = resumeData?.summary?.content || "";
-
-		const hasSummary = Boolean(summary && summary.trim().length > 20);
-		const expItems = sections?.experience?.items || [];
-		const eduItems = sections?.education?.items || [];
-		const skillItems = sections?.skills?.items || [];
-		const projectItems = sections?.projects?.items || [];
-
-		const missingSections: string[] = [];
-		if (!basics.name || !basics.headline) missingSections.push("Personal details & Target Headline");
-		if (!hasSummary) missingSections.push("Professional Summary");
-		if (expItems.length === 0) missingSections.push("Work Experience");
-		if (eduItems.length === 0) missingSections.push("Education History");
-		if (skillItems.length === 0) missingSections.push("Skills List");
-
-		const suggestions: string[] = [];
-		if (!hasSummary) {
-			suggestions.push("Add a targeted 2-3 line career summary highlighting your core strengths.");
-		}
-		if (expItems.length === 0) {
-			suggestions.push("Add at least 1-2 practical experiences or projects with measurable contributions.");
-		} else {
-			suggestions.push("Strengthen experience bullet points by connecting your tools directly to project outcomes.");
-		}
-		if (eduItems.length === 0) {
-			suggestions.push("List your primary degree, university, and graduation year so recruiters can verify your background.");
-		}
-		if (skillItems.length < 5) {
-			suggestions.push("Expand your core skills list with relevant technologies and tools mentioned in your target role.");
-		}
-
-		// Calculate client-side completion / match score
-		let score = 50;
-		if (hasSummary) score += 10;
-		if (expItems.length > 0) score += 15;
-		if (eduItems.length > 0) score += 10;
-		if (skillItems.length >= 4) score += 15;
-
-		const roleTokens = (targetRole || "developer software engineer")
-			.toLowerCase()
-			.split(/[\s,/]+/)
-			.filter((t) => t.length > 2);
-		const matchedSkills: string[] = [];
-		const missingSkills: string[] = [];
-
-		skillItems.forEach((s: any) => {
-			const name = typeof s === "string" ? s : s?.name || "";
-			if (name) matchedSkills.push(name);
-		});
-
-		roleTokens.forEach((tok) => {
-			if (!matchedSkills.some((m) => m.toLowerCase().includes(tok))) {
-				missingSkills.push(tok.charAt(0).toUpperCase() + tok.slice(1));
-			}
-		});
-
-		return {
-			match_score: Math.min(score, 94),
-			verdict: missingSections.length === 0 ? "Strong Foundational Profile" : "Profile Needs Completion",
-			matched_keywords: matchedSkills.slice(0, 8),
-			missing_keywords: missingSections.slice(0, 5),
-			missing_skills: missingSkills.slice(0, 4),
-			suggestions: suggestions.length > 0 ? suggestions : ["Profile looks well-rounded. Review layout before export."],
-			summary: `Client-side review of ${basics.name || "candidate"}'s resume for ${targetRole || "target position"}. Identified ${matchedSkills.length} existing skills and ${missingSections.length} recommended sections to enhance.`,
-		};
-	};
-
-	// Call real JD Match API or fallback to instant client-side analysis in standalone mode
+	// Call real JD Match API; do not generate fake client-side report if API fails
 	const handleRunMatch = async () => {
 		if (!selectedResumeId) return;
 		if (selectedResumeId === "file_upload" && !uploadingFile) return;
@@ -197,55 +126,23 @@ function MatchToJobRouteComponent() {
 		setMatchError(null);
 		setStep("loading");
 
-		// Fetch selected local resume if available
-		let localResume: any = null;
-		if (selectedResumeId !== "file_upload") {
-			try {
-				localResume = await api.fetchResume(selectedResumeId);
-			} catch {
-				// ignore
-			}
-		}
-
 		try {
-			let res: any = null;
 			const fullJobDescription = `Role: ${role}\nCompany: ${company}\n\nJob Description:\n${jobDescription}`;
-
-			// Try remote API if connected, else catch immediately and fall back to local analysis
-			try {
-				if (selectedResumeId === "file_upload") {
-					res = await api.jdMatchUpload({ resume_upload: uploadingFile!, jd_text: fullJobDescription });
-				} else {
-					res = await api.jdMatch({ resume_id: selectedResumeId, jd_text: fullJobDescription });
-				}
-			} catch (apiErr) {
-				console.info("[Resume Review] Remote API offline or unavailable, using standalone client analysis:", apiErr);
-			}
+			const res =
+				selectedResumeId === "file_upload"
+					? await api.jdMatchUpload({ resume_upload: uploadingFile!, jd_text: fullJobDescription })
+					: await api.jdMatch({ resume_id: selectedResumeId, jd_text: fullJobDescription });
 
 			if (res?.success && res?.jdMatch) {
 				setMatchResult(res.jdMatch);
 				setStep("report");
 			} else {
-				// Standalone fallback: Analyze local resume data or uploaded file
-				const analysis = analyzeResumeDataLocally(
-					localResume?.data || defaultResumeData,
-					role || "Professional",
-					company || "Company",
-					jobDescription
-				);
-				setMatchResult(analysis);
-				setStep("report");
+				setMatchError("Unable to complete job description match from the backend service.");
+				setStep("pick_resume");
 			}
 		} catch (e: any) {
-			// Fallback safely to client-side report without showing raw errors to user
-			const analysis = analyzeResumeDataLocally(
-				localResume?.data || defaultResumeData,
-				role || "Professional",
-				company || "Company",
-				jobDescription
-			);
-			setMatchResult(analysis);
-			setStep("report");
+			setMatchError(e?.message || "Failed to run job description match. Please ensure the backend service is available.");
+			setStep("pick_resume");
 		}
 	};
 
@@ -269,41 +166,23 @@ function MatchToJobRouteComponent() {
 				})),
 			};
 
-			let res: any = null;
-			try {
-				res = await api.onboardingJdMatch({
-					jd_text: fullJobDescription,
-					onboarding_questions: onboardingQuestions,
-					onboarding_answers: formattedAnswers as any,
-				});
-			} catch (apiErr) {
-				console.info("[Resume Review] Remote onboarding match offline, providing standalone report.");
-			}
+			const res = await api.onboardingJdMatch({
+				jd_text: fullJobDescription,
+				onboarding_questions: onboardingQuestions,
+				onboarding_answers: formattedAnswers as any,
+			});
 
 			if (res?.success || res?.jd_match_id) {
 				setMatchResult(res.jdMatch || res.report);
 				setJdMatchId(res.jd_match_id);
 				setStep("report");
 			} else {
-				// Standalone simulated report
-				const simulated = analyzeResumeDataLocally(
-					defaultResumeData,
-					role || "Role",
-					company || "Company",
-					fullJobDescription
-				);
-				setMatchResult(simulated);
-				setStep("report");
+				setMatchError("Unable to complete onboarding JD match from the backend service.");
+				setStep("start_fresh");
 			}
 		} catch (e: any) {
-			const simulated = analyzeResumeDataLocally(
-				defaultResumeData,
-				role || "Role",
-				company || "Company",
-				jobDescription
-			);
-			setMatchResult(simulated);
-			setStep("report");
+			setMatchError(e?.message || "Failed to run onboarding JD match. Please ensure the backend service is available.");
+			setStep("start_fresh");
 		}
 	};
 
@@ -892,9 +771,6 @@ function MatchToJobRouteComponent() {
 							<ArrowLeftIcon className="size-4" />
 							<span>Back</span>
 						</button>
-						<span className="text-[11px] font-bold tracking-wider uppercase px-2.5 py-1 rounded bg-slate-800 text-amber-300 border border-amber-500/20">
-							CLIENT ANALYSIS · STANDALONE
-						</span>
 					</div>
 
 					<div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
