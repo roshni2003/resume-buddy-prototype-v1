@@ -13,7 +13,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { useConfirm } from "@/hooks/use-confirm";
 import { usePrompt } from "@/hooks/use-prompt";
-import { authClient } from "@/integrations/auth/client";
+import { useAuth } from "@/hooks/useAuth";
 import { api } from "@/utils/api";
 import { SectionBase } from "../shared/section-base";
 
@@ -21,7 +21,8 @@ export function SharingSectionBuilder() {
 	const prompt = usePrompt();
 	const confirm = useConfirm();
 	const [_, copyToClipboard] = useCopyToClipboard();
-	const { data: session } = authClient.useSession();
+	const { user } = useAuth();
+	const session = user ? { user: { ...user, username: user.email?.split("@")[0] || "user" } } : null;
 	const queryClient = useQueryClient();
 	const params = useParams({ from: "/builder/$resumeId" });
 

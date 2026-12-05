@@ -1,4 +1,14 @@
-import { api } from "@/utils/api";
+import {
+	api,
+	type ConductEducationStoryInterviewRequest,
+	type ConductExperienceStoryInterviewRequest,
+	type ConductProjectStoryInterviewRequest,
+	type ConductStoryInterviewResponse,
+	type ConductVolunteeringStoryInterviewRequest,
+	type StorySectionType,
+	type SyncStoryInterviewRequest,
+	type SyncStoryInterviewResponse,
+} from "@/utils/api";
 
 /**
  * Backend-Only AI Helpers
@@ -53,27 +63,32 @@ export async function generateBulletsWithDeepSeek(
 
 /**
  * Extract distinct items/topics mentioned in user's story to display in "Here's what I heard" checklist.
- * Calls the backend endpoint `/api/openapi/ai/story-to-bullet-points`.
+ * Calls the backend endpoint `/api/openapi/ai/story-to-bullet-points` and returns `story_id` + `topics`.
  * Does not generate fallback answers if the API call fails.
  */
 export async function extractTopicsFromStory(
 	experienceTitle: string,
 	organization: string | undefined,
-	storyAnswer: string
-): Promise<string[]> {
+	storyAnswer: string,
+	sectionType?: StorySectionType
+): Promise<{ storyId: string; topics: string[] }> {
 	const res = await api.storyToBulletPoints({
 		story: storyAnswer,
 		role: experienceTitle,
 		company: organization,
+		section_type: sectionType,
 	});
 
 	if (!Array.isArray(res?.bullets)) {
-		return [];
+		return { storyId: res?.story_id || "", topics: [] };
 	}
 
-	return res.bullets
-		.map((line) => String(line).replace(/^[•\-\*\d\.\s]+/, "").trim())
-		.filter((line) => line.length > 0);
+	return {
+		storyId: res.story_id || "",
+		topics: res.bullets
+			.map((line) => String(line).replace(/^[•\-\*\d\.\s]+/, "").trim())
+			.filter((line) => line.length > 0),
+	};
 }
 
 export type ExperienceLevel = "junior" | "mid" | "senior" | "lead";
@@ -113,14 +128,102 @@ export function detectExperienceLevel(
 }
 
 /**
- * Follow-up question generator placeholder.
- * No backend API exists yet for follow-up questions, so no answer is generated.
+ * Conduct one conversational turn for an Experience story bullet via backend
+ * `POST /api/openapi/ai/experience-story-interview`.
  */
-export async function generateFollowUpQuestionForTopic(
-	_topic: string,
-	_experienceTitle: string,
-	_organization?: string,
-	_targetRole?: string
-): Promise<string> {
-	return "";
+export async function conductExperienceInterviewTurn(
+	payload: ConductExperienceStoryInterviewRequest
+): Promise<ConductStoryInterviewResponse> {
+	return api.conductStoryInterview(payload);
+}
+
+/**
+ * Conduct one conversational turn for a Project story bullet via backend
+ * `POST /api/openapi/ai/project-story-interview`.
+ */
+export async function conductProjectInterviewTurn(
+	payload: ConductProjectStoryInterviewRequest
+): Promise<ConductStoryInterviewResponse> {
+	return api.conductProjectStoryInterview(payload);
+}
+
+/**
+ * Conduct one conversational turn for an Education story bullet via backend
+ * `POST /api/openapi/ai/education-story-interview`.
+ */
+export async function conductEducationInterviewTurn(
+	payload: ConductEducationStoryInterviewRequest
+): Promise<ConductStoryInterviewResponse> {
+	return api.conductEducationStoryInterview(payload);
+}
+
+/**
+ * Conduct one conversational turn for a Volunteering story bullet via backend
+ * `POST /api/openapi/ai/volunteering-story-interview`.
+ */
+export async function conductVolunteeringInterviewTurn(
+	payload: ConductVolunteeringStoryInterviewRequest
+): Promise<ConductStoryInterviewResponse> {
+	return api.conductVolunteeringStoryInterview(payload);
+}
+
+/**
+ * Uniformly dispatch one story interview turn to the endpoint matching `sectionType`.
+ */
+export async function conductStoryInterviewBySection(
+	sectionType: StorySectionType,
+	params: {
+		story_id: string;
+		topic?: string;
+		title?: string;
+		subtitle?: string;
+		technologies?: string;
+		conversation_history?: Array<{ role: "user" | "assistant"; content: string }>;
+		latest_answer: string;
+	}
+): Promise<ConductStoryInterviewResponse> {
+	const base = {
+		story_id: params.story_id,
+		topic: params.topic,
+		conversation_history: params.conversation_history,
+		latest_answer: params.latest_answer,
+	};
+
+	const handlers: Record<StorySectionType, () => Promise<ConductStoryInterviewResponse>> = {
+		experience: () =>
+			api.conductStoryInterview({
+				...base,
+				role_title: params.title,
+				company_name: params.subtitle,
+			}),
+		project: () =>
+			api.conductProjectStoryInterview({
+				...base,
+				project_name: params.title,
+				technologies_used: params.technologies || params.subtitle,
+			}),
+		education: () =>
+			api.conductEducationStoryInterview({
+				...base,
+				degree_or_course: params.title,
+				institution_name: params.subtitle,
+			}),
+		volunteering: () =>
+			api.conductVolunteeringStoryInterview({
+				...base,
+				organization_or_initiative: params.subtitle || params.title,
+			}),
+	};
+
+	return handlers[sectionType]();
+}
+
+/**
+ * Persist completed story interview conversations & token usage via backend
+ * `POST /api/openapi/ai/story-interview/sync`.
+ */
+export async function syncStoryInterviewSession(
+	payload: SyncStoryInterviewRequest
+): Promise<SyncStoryInterviewResponse> {
+	return api.syncStoryInterview(payload);
 }

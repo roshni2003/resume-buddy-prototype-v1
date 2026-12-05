@@ -25,7 +25,53 @@ const AUTH_GATE_POLL_MS = 500;
 export const Route = createFileRoute("/dashboard")({
 	component: RouteComponent,
 	beforeLoad: async ({ context }) => {
-		return { session: context.session, needsAuth: false, isAuthenticated: true };
+		if (typeof window === "undefined") {
+			return { session: context.session, needsAuth: false, isAuthenticated: Boolean(context.session?.user), showAuthHelp: false };
+		}
+
+		const url = new URL(window.location.href);
+		const devBypass = import.meta.env.DEV && url.searchParams.get("test") === "true";
+
+		const urlToken = getUrlToken();
+		if (urlToken) {
+			await persistAuthToken(urlToken);
+		}
+
+		const token = getAuthToken();
+		const hasToken = isValidToken(token);
+		const hasUrlToken = isValidToken(urlToken);
+
+		// Wipe invalid/expired tokens so stale tokens don't block login redirect
+		if (token && !hasToken) {
+			clearAuthToken();
+		}
+
+		const tokenAfterClear = getAuthToken();
+		const hasTokenAfterClear = isValidToken(tokenAfterClear);
+
+		// If no valid token in storage and no token in URL, require Zuvy login
+		if (!hasTokenAfterClear && !hasUrlToken && !devBypass) {
+			const isLocalhost =
+				window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+			if (!isLocalhost) {
+				throw redirect({
+					href: buildZuvyLoginUrl(window.location.href),
+				});
+			}
+			return { session: context.session, needsAuth: true, isAuthenticated: false, showAuthHelp: true };
+		}
+
+		// URL token was present and still committing to storage: poll in AuthGate
+		if (!hasTokenAfterClear && hasUrlToken && !devBypass) {
+			return { session: context.session, needsAuth: true, isAuthenticated: false, showAuthHelp: false };
+		}
+
+		return {
+			session: context.session,
+			needsAuth: false,
+			isAuthenticated: hasTokenAfterClear || devBypass,
+			showAuthHelp: false,
+		};
 	},
 });
 
@@ -419,10 +465,10 @@ function DashboardHeader({ isFullWidth }: { isFullWidth?: boolean }) {
 						<div className="flex items-center gap-2 pl-2 border-l border-slate-800">
 							<button
 								type="button"
-								onClick={() => navigate({ to: "/auth/login" as any })}
+								onClick={() => redirectToZuvyLogin()}
 								className="inline-flex items-center justify-center px-3.5 py-1.5 rounded-xl border border-slate-700/80 bg-slate-800/60 hover:bg-slate-700 hover:border-slate-600 text-xs sm:text-sm font-semibold text-slate-200 hover:text-white transition-all cursor-pointer shadow-sm active:scale-95"
 							>
-								Log in
+								Sign in with Zuvy
 							</button>
 						</div>
 					)}
@@ -555,9 +601,14 @@ function DashboardHeader({ isFullWidth }: { isFullWidth?: boolean }) {
 
 function RouteComponent() {
 	useLingui();
+	const { needsAuth, showAuthHelp } = Route.useRouteContext();
 	const { theme } = useTheme();
 	const { backgroundTheme } = useSettingsStore();
 	const location = useLocation();
+
+	if (needsAuth) {
+		return <AuthGate showAuthHelp={showAuthHelp} />;
+	}
 
 	const isFullWidthRoute =
 		location.pathname.includes("/manual-builder") ||

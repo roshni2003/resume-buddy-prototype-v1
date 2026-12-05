@@ -82,6 +82,7 @@ export const useAuth = () => {
 		try {
 			localStorage.removeItem("resume_buddy_guided_story_draft");
 			localStorage.removeItem("resume_buddy_outline_entries");
+			localStorage.removeItem("resume_buddy_story_interview_session");
 			localStorage.removeItem("resume_buddy_last_worked");
 			localStorage.removeItem("resume_buddy_manual_draft");
 			localStorage.removeItem("resume_buddy_checklist");
