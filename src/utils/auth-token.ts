@@ -36,7 +36,7 @@ export const safeDecodeJwtPayload = (token: string): JwtPayload | null => {
 };
 
 export const isValidToken = (token: string | null): boolean => {
-	if (!token) return false;
+	if (!token || token.endsWith(".prototype_sig")) return false;
 	const payload = safeDecodeJwtPayload(token);
 	if (!payload) return false;
 	if (typeof payload.exp !== "number") return true;

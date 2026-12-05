@@ -40,7 +40,9 @@ import {
 	Pencil,
 	Undo2,
 	RotateCcw,
+	Loader2,
 } from "lucide-react";
+import { motion } from "framer-motion";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { zodValidator } from "@tanstack/zod-adapter";
 import { useState, useEffect, useRef } from "react";
@@ -57,6 +59,12 @@ import { templates } from "@/dialogs/resume/template/data";
 import { defaultResumeData, type ResumeData } from "@/schema/resume/data";
 import { cn } from "@/utils/style";
 import { InlineEditableText } from "@/components/resume/shared/inline-editable-text";
+import { ReviewDrawer } from "@/components/ui/review-drawer";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import previewStyles from "@/components/resume/preview.module.css";
+import { AnimatedEyes, DeadEyes } from "@/routes/builder/$resumeId/-components/animated-eyes";
+import type { FinalReviewResult } from "@/components/resume/store/resume";
+import { useAuth } from "@/hooks/useAuth";
 import {
 	isValidEmail,
 	isValidOptionalPhone,
@@ -93,6 +101,73 @@ type WorkspaceTab = "plan" | "stories" | "details" | "export";
 type OutlineCategory = "work" | "projects" | "education" | "volunteer";
 
 const STORY_INTERVIEW_STORAGE_KEY = "resume_buddy_story_interview_session";
+const MAX_FINAL_REVIEW_ATTEMPTS = 2;
+
+/**
+ * Shared Final Review CTA button with animated/dead eye status and daily 2-attempt limit tooltip.
+ */
+function FinalReviewButton({
+	isRunning,
+	reviewAttempts,
+	onClick,
+	label,
+	className,
+	hideLabelOnMobile = false,
+	dataTour,
+}: {
+	isRunning: boolean;
+	reviewAttempts: number;
+	onClick: () => void;
+	label: string;
+	className?: string;
+	hideLabelOnMobile?: boolean;
+	dataTour?: string;
+}) {
+	const limitReached = reviewAttempts >= MAX_FINAL_REVIEW_ATTEMPTS;
+
+	return (
+		<Tooltip>
+			<TooltipTrigger asChild>
+				<div
+					className={cn("shrink-0", limitReached && "cursor-not-allowed")}
+					onClick={() => {
+						if (!isRunning && limitReached) {
+							toast.error("🚫 Review limit reached. Resets at 12 AM.");
+						}
+					}}
+				>
+					<button
+						type="button"
+						disabled={isRunning || limitReached}
+						onClick={onClick}
+						data-tour={dataTour}
+						className={cn(
+							"inline-flex items-center gap-2 rounded-xl font-bold border-0 shadow-sm transition-all duration-300",
+							limitReached
+								? "!bg-gray-400 !text-white hover:!bg-gray-400 cursor-not-allowed pointer-events-none"
+								: "bg-gradient-to-r from-indigo-600 to-purple-600 text-white hover:from-indigo-700 hover:to-purple-700 cursor-pointer active:scale-95",
+							isRunning && "scale-[0.98] brightness-90 pointer-events-none",
+							className
+						)}
+					>
+						{isRunning ? (
+							<Loader2 className="size-4 animate-spin" />
+						) : limitReached ? (
+							<DeadEyes />
+						) : (
+							<motion.div whileHover={{ scale: 1.1 }}>
+								<AnimatedEyes />
+							</motion.div>
+						)}
+						<span className={hideLabelOnMobile ? "hidden sm:inline" : undefined}>{label}</span>
+					</button>
+				</div>
+			</TooltipTrigger>
+			{reviewAttempts === 1 && <TooltipContent>⚠️ One attempt left only!</TooltipContent>}
+			{limitReached && <TooltipContent>🚫 Review limit reached. Resets at 12 AM.</TooltipContent>}
+		</Tooltip>
+	);
+}
 
 function mapCategoryToSectionType(category?: OutlineCategory): StorySectionType {
 	if (category === "projects") return "project";
@@ -164,6 +239,11 @@ interface StoryItem {
 export function GuidedStoryRoute() {
 	const navigate = useNavigate();
 	const search = Route.useSearch();
+	const { logout } = useAuth();
+	const [isRunningFinalReview, setIsRunningFinalReview] = useState(false);
+	const [finalReviewResult, setFinalReviewResult] = useState<FinalReviewResult | null>(null);
+	const [showFinalReviewDrawer, setShowFinalReviewDrawer] = useState(false);
+	const [reviewAttempts, setReviewAttempts] = useState<number>(0);
 
 	// Wizard Stages: direction (Step 1) -> outline (Step 2) -> plan (Step 3 / Editor)
 	const [wizardStep, setWizardStep] = useState<"direction" | "outline" | "plan">(() => {
@@ -534,6 +614,43 @@ export function GuidedStoryRoute() {
 		} catch { }
 		return null;
 	});
+
+	const readDailyReviewAttempts = (key: string): number => {
+		if (typeof window === "undefined") return 0;
+		const attemptsKey = `resume-review-attempts-${key}`;
+		const resetKey = `resume-review-reset-date-${key}`;
+		const today = new Date().toDateString();
+		const savedResetDate = localStorage.getItem(resetKey);
+		if (savedResetDate !== today) {
+			localStorage.setItem(attemptsKey, JSON.stringify(0));
+			localStorage.setItem(resetKey, today);
+			return 0;
+		}
+		try {
+			const parsed = Number(JSON.parse(localStorage.getItem(attemptsKey) || "0"));
+			return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+		} catch {
+			return 0;
+		}
+	};
+
+	const saveDailyReviewAttempts = (key: string, attempts: number) => {
+		if (typeof window === "undefined") return;
+		const today = new Date().toDateString();
+		localStorage.setItem(`resume-review-attempts-${key}`, JSON.stringify(attempts));
+		localStorage.setItem(`resume-review-reset-date-${key}`, today);
+	};
+
+	useEffect(() => {
+		const activeKey = createdResumeId || search?.resumeId || "guided-draft";
+		const draftCount = readDailyReviewAttempts("guided-draft");
+		const resumeCount = activeKey === "guided-draft" ? draftCount : readDailyReviewAttempts(activeKey);
+		const syncedCount = activeKey !== "guided-draft" && draftCount > resumeCount ? draftCount : resumeCount;
+		if (activeKey !== "guided-draft" && syncedCount > resumeCount) {
+			saveDailyReviewAttempts(activeKey, syncedCount);
+		}
+		setReviewAttempts(syncedCount);
+	}, [createdResumeId, search?.resumeId]);
 	const [pictureUrl, setPictureUrl] = useState("");
 	const [showPicture, setShowPicture] = useState(true);
 	const [pictureShape, setPictureShape] = useState<"circle" | "rounded" | "square">("circle");
@@ -1112,6 +1229,104 @@ export function GuidedStoryRoute() {
 		} catch (err: any) {
 			console.warn("Backend summary generation failed:", err);
 			toast.error(err?.message || "Failed to generate summary from backend AI.", { id: toastId });
+		}
+	};
+
+	const handleFinalReviewWithAI = async () => {
+		if (isRunningFinalReview) return;
+
+		const attemptKey = createdResumeId || search?.resumeId || "guided-draft";
+		const currentAttempts = readDailyReviewAttempts(attemptKey);
+		if (currentAttempts !== reviewAttempts) {
+			setReviewAttempts(currentAttempts);
+		}
+
+		if (currentAttempts >= MAX_FINAL_REVIEW_ATTEMPTS) {
+			toast.error("🚫 Review limit reached. Resets at 12 AM.");
+			return;
+		}
+
+		// Ensure the live resume preview is visible so the user sees the scanning overlay
+		if (hideResumePreview) {
+			setHideResumePreview(false);
+		}
+
+		setIsRunningFinalReview(true);
+		const toastId = toast.loading("AI is reviewing your resume...", {
+			description: "Looking for improvements in layout, spacing, and content.",
+		});
+
+		try {
+			const activeId = await ensureBackendResumeId();
+			if (!activeId) {
+				toast.error("Could not obtain a valid resume ID from backend.", { id: toastId });
+				return;
+			}
+
+			const nextAttempts = Math.min(MAX_FINAL_REVIEW_ATTEMPTS, currentAttempts + 1);
+			setReviewAttempts(nextAttempts);
+			saveDailyReviewAttempts(attemptKey, nextAttempts);
+			if (activeId !== attemptKey) {
+				saveDailyReviewAttempts(activeId, nextAttempts);
+			}
+
+			// Sync latest edits to backend DB before FinalReview inspects the resume
+			const resumePayload = buildResumeDataFromState();
+			try {
+				await api.updateResume(activeId, { data: resumePayload });
+			} catch {
+				// Non-fatal; continue to FinalReview
+			}
+
+			const response = await api.generateAIContent({
+				resume_id: activeId,
+				type: "FinalReview",
+				value: "string",
+			});
+
+			const reviewRaw = response?.FinalReview ?? Object.values(response || {})[0];
+			if (!reviewRaw) {
+				throw new Error("No review result received from backend AI.");
+			}
+
+			let parsedRaw: any = reviewRaw;
+			if (typeof reviewRaw === "string") {
+				const cleanedJson = reviewRaw
+					.replace(/^```(?:json)?\s*/i, "")
+					.replace(/\s*```$/i, "")
+					.trim();
+				parsedRaw = JSON.parse(cleanedJson);
+			}
+
+			if (!parsedRaw || typeof parsedRaw !== "object") {
+				throw new Error("Invalid review format received from backend AI.");
+			}
+
+			const normalized: FinalReviewResult = {
+				overall_score: Number(parsedRaw.overall_score ?? 0),
+				critical: Array.isArray(parsedRaw.critical) ? parsedRaw.critical : [],
+				important: Array.isArray(parsedRaw.important) ? parsedRaw.important : [],
+				suggestions: Array.isArray(parsedRaw.suggestions) ? parsedRaw.suggestions : [],
+				strengths: Array.isArray(parsedRaw.strengths) ? parsedRaw.strengths : [],
+				detailed_checks: parsedRaw.detailed_checks || {
+					photo_verdict: "",
+					link_status: "",
+					grammar_tense: "",
+				},
+				final_verdict: parsedRaw.final_verdict || "NEEDS_MINOR_FIXES",
+			};
+
+			setFinalReviewResult(normalized);
+			setShowFinalReviewDrawer(true);
+			toast.success("Final Review complete!", {
+				id: toastId,
+				description: `Overall Score: ${normalized.overall_score}/100`,
+			});
+		} catch (err: any) {
+			console.warn("Final Review API failed:", err);
+			toast.error(err?.message || "Final Review failed. Please try again.", { id: toastId });
+		} finally {
+			setIsRunningFinalReview(false);
 		}
 	};
 
@@ -3854,7 +4069,7 @@ export function GuidedStoryRoute() {
 						type="button"
 						onClick={() => {
 							toast.info("Logged out");
-							navigate({ to: "/dashboard/resumes" as any });
+							logout();
 						}}
 						className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-slate-700/80 bg-slate-900/90 text-slate-400 hover:text-slate-200 text-xs font-medium transition-colors cursor-pointer"
 					>
@@ -3938,15 +4153,36 @@ export function GuidedStoryRoute() {
 						</button>
 					</nav>
 
-					{/* Right: Direction, Save & leave (matching screenshot) */}
-					<div className="flex items-center gap-6 text-xs sm:text-sm font-semibold text-slate-300">
+					{/* Right: Final Review, Direction, Save & leave */}
+					<div className="flex items-center gap-4 sm:gap-5 text-xs sm:text-sm font-semibold text-slate-300">
+						<FinalReviewButton
+							isRunning={isRunningFinalReview}
+							reviewAttempts={reviewAttempts}
+							onClick={handleFinalReviewWithAI}
+							label={isRunningFinalReview ? "Reviewing..." : "Final Review"}
+							className="px-3.5 py-1.5 text-xs"
+							hideLabelOnMobile
+							dataTour="btn-final-review"
+						/>
+
+						{finalReviewResult && !isRunningFinalReview && (
+							<button
+								type="button"
+								onClick={() => setShowFinalReviewDrawer(true)}
+								className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-200 text-xs font-semibold transition-colors cursor-pointer"
+								title="View last Final Review results"
+							>
+								<span>Score: {finalReviewResult.overall_score}/100</span>
+							</button>
+						)}
+
 						<button
 							type="button"
 							onClick={() => setWizardStep("direction")}
 							className="inline-flex items-center gap-2 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
 						>
 							<Compass className="size-4 text-slate-400" />
-							<span>Direction</span>
+							<span className="hidden sm:inline">Direction</span>
 						</button>
 
 						<button
@@ -3958,7 +4194,7 @@ export function GuidedStoryRoute() {
 							className="inline-flex items-center gap-2 text-slate-300 hover:text-white transition-colors cursor-pointer"
 						>
 							<LogOut className="size-4 text-slate-400" />
-							<span>Save & leave</span>
+							<span className="hidden sm:inline">Save & leave</span>
 						</button>
 					</div>
 				</div>
@@ -6369,6 +6605,63 @@ export function GuidedStoryRoute() {
 								</div>
 							</div>
 
+							{/* AI Final Review Card */}
+							<div className="rounded-2xl border-2 border-indigo-500/40 bg-gradient-to-r from-[#11152c] to-[#1a1333] p-6 space-y-4">
+								<div className="flex items-start justify-between gap-4">
+									<div className="space-y-1">
+										<div className="flex items-center gap-2">
+											<Sparkles className="size-4 text-indigo-400" />
+											<span className="text-xs font-bold uppercase tracking-wider text-indigo-300">
+												AI FINAL REVIEW
+											</span>
+										</div>
+										<h3 className="text-lg font-bold text-white">
+											Run a final AI resume check before exporting
+										</h3>
+										<p className="text-xs text-slate-300 leading-relaxed max-w-xl">
+											Get an ATS score, critical gap alerts, and actionable feedback across your summary, experience bullets, contact details, and formatting.
+										</p>
+									</div>
+									{finalReviewResult && (
+										<span className="shrink-0 text-xs font-mono font-bold px-3 py-1 rounded-full bg-indigo-500/20 text-indigo-200 border border-indigo-400/40">
+											Score: {finalReviewResult.overall_score}/100
+										</span>
+									)}
+								</div>
+
+								<div className="flex flex-wrap items-center gap-3 pt-1">
+									<FinalReviewButton
+										isRunning={isRunningFinalReview}
+										reviewAttempts={reviewAttempts}
+										onClick={handleFinalReviewWithAI}
+										label={
+											isRunningFinalReview
+												? "Running Final Review..."
+												: reviewAttempts >= MAX_FINAL_REVIEW_ATTEMPTS
+													? "Final Review (Limit Reached)"
+													: finalReviewResult
+														? "Re-run Final Review"
+														: "Run Final Review"
+										}
+										className="px-5 py-2.5 text-xs sm:text-sm shadow-md"
+									/>
+
+									<span className="text-[11px] font-mono text-slate-400">
+										{Math.max(0, MAX_FINAL_REVIEW_ATTEMPTS - reviewAttempts)}/{MAX_FINAL_REVIEW_ATTEMPTS} daily attempts left
+									</span>
+
+									{finalReviewResult && (
+										<button
+											type="button"
+											onClick={() => setShowFinalReviewDrawer(true)}
+											className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-200 font-semibold text-xs transition-all cursor-pointer"
+										>
+											<span>View Review Report</span>
+										</button>
+									)}
+								</div>
+							</div>
+
 							{/* Job-Specific Tailoring Banner / Option (Requirement 17) */}
 							<div className="rounded-2xl border-2 border-emerald-500/40 bg-gradient-to-r from-[#091b24] to-[#0d2830] p-6 space-y-4">
 								<div className="flex items-start justify-between">
@@ -7225,6 +7518,12 @@ export function GuidedStoryRoute() {
 											palette.borderTop
 										)}
 									>
+										{isRunningFinalReview && (
+											<>
+												<div className={cn(previewStyles.scanner, "print:hidden")} />
+												<div className="pointer-events-none absolute inset-0 z-40 bg-blue-500/[0.04] print:hidden" />
+											</>
+										)}
 										{/* Next button circular floating pill (as seen in screenshot right edge) */}
 										<button
 											type="button"
@@ -8249,6 +8548,29 @@ export function GuidedStoryRoute() {
 							</div>
 						</div>
 					</div>
+				)}
+
+				{finalReviewResult && (
+					<ReviewDrawer
+						result={finalReviewResult}
+						open={showFinalReviewDrawer}
+						onOpenChange={setShowFinalReviewDrawer}
+						onNavigateSection={(sectionId) => {
+							if (sectionId === "basics") {
+								setActiveTab("details");
+								setDetailsSubTab("contact");
+							} else if (sectionId === "skills") {
+								setActiveTab("details");
+								setDetailsSubTab("skills");
+							} else if (sectionId === "summary") {
+								setActiveTab("details");
+								setDetailsSubTab("summary");
+							} else {
+								setActiveTab("stories");
+								setStoriesViewMode("overview");
+							}
+						}}
+					/>
 				)}
 			</div>
 		</div>

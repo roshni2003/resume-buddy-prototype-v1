@@ -295,6 +295,7 @@ export interface JDMatchResult {
 
 export interface JDMatchResponse {
 	success: boolean;
+	jd_match_id?: string;
 	jdMatch: JDMatchResult;
 }
 
@@ -1070,27 +1071,15 @@ export const api = {
 	},
 
 	// 16. POST: /ai/jd-match
-	jdMatch: (payload: { resume_id: string; jd_text: string }) => {
-		const token = getAuthToken();
-		return fetch(`${ZUVY_API_ROOT_URL}/ai/jd-match`, {
+	jdMatch: (payload: { resume_id: string; jd_text: string }) =>
+		request<JDMatchResponse>(`${ZUVY_API_ROOT_URL}/ai/jd-match`, {
 			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				...(token ? { Authorization: `Bearer ${token}` } : {}),
-			},
 			body: JSON.stringify(payload),
-		}).then(async (res) => {
-			if (!res.ok) {
-				const err = await res.json().catch(() => ({}));
-				throw new Error(err.message || `Request failed with status ${res.status}`);
-			}
-			return res.json() as Promise<JDMatchResponse>;
-		});
-	},
+		}),
+
 	// 17. POST: /ai/jd-match-upload
 	jdMatchUpload: (payload: { resume_upload: File; jd_text: string }) => {
 		const token = getAuthToken();
-
 		const formData = new FormData();
 		formData.append("resume_upload", payload.resume_upload);
 		formData.append("jd_text", payload.jd_text);
@@ -1102,6 +1091,15 @@ export const api = {
 			},
 			body: formData,
 		}).then(async (res) => {
+			if (res.status === 401) {
+				if (typeof window !== "undefined" && token) {
+					try {
+						window.sessionStorage.setItem(UNAUTHORIZED_FLAG_KEY, "1");
+					} catch { /* ignore */ }
+					window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT, { detail: { url: `${ZUVY_API_ROOT_URL}/ai/jd-match-upload` } }));
+				}
+				throw new Error("Unauthorized");
+			}
 			if (!res.ok) {
 				const err = await res.json().catch(() => ({}));
 				throw new Error(err.message || `Request failed with status ${res.status}`);
@@ -1113,7 +1111,6 @@ export const api = {
 	// 18. POST: /ai/resume-upload
 	resumeUpload: (payload: { resume_upload: File }) => {
 		const token = getAuthToken();
-
 		const formData = new FormData();
 		formData.append("resume_upload", payload.resume_upload);
 
@@ -1124,6 +1121,15 @@ export const api = {
 			},
 			body: formData,
 		}).then(async (res) => {
+			if (res.status === 401) {
+				if (typeof window !== "undefined" && token) {
+					try {
+						window.sessionStorage.setItem(UNAUTHORIZED_FLAG_KEY, "1");
+					} catch { /* ignore */ }
+					window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT, { detail: { url: `${ZUVY_API_ROOT_URL}/ai/resume-upload` } }));
+				}
+				throw new Error("Unauthorized");
+			}
 			if (!res.ok) {
 				const err = await res.json().catch(() => ({}));
 				throw new Error(err.message || `Request failed with status ${res.status}`);
@@ -1133,42 +1139,18 @@ export const api = {
 	},
 
 	// 19. POST: /ai/onboarding-jd-match
-	onboardingJdMatch: (payload: { jd_text: string; onboarding_questions: any; onboarding_answers: any }) => {
-		const token = getAuthToken();
-		return fetch(`${ZUVY_API_ROOT_URL}/ai/onboarding-jd-match`, {
+	onboardingJdMatch: (payload: { jd_text: string; onboarding_questions: any; onboarding_answers: any }) =>
+		request<any>(`${ZUVY_API_ROOT_URL}/ai/onboarding-jd-match`, {
 			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				...(token ? { Authorization: `Bearer ${token}` } : {}),
-			},
 			body: JSON.stringify(payload),
-		}).then(async (res) => {
-			if (!res.ok) {
-				const err = await res.json().catch(() => ({}));
-				throw new Error(err.message || `Request failed with status ${res.status}`);
-			}
-			return res.json() as Promise<any>; // Should return jd_match_id and report
-		});
-	},
+		}),
 
 	// 20. POST: /ai/tailor-resume
-	tailorResume: (payload: { jd_match_id: string; template?: string }) => {
-		const token = getAuthToken();
-		return fetch(`${ZUVY_API_ROOT_URL}/ai/tailor-resume`, {
+	tailorResume: (payload: { jd_match_id: string; template?: string }) =>
+		request<any>(`${ZUVY_API_ROOT_URL}/ai/tailor-resume`, {
 			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				...(token ? { Authorization: `Bearer ${token}` } : {}),
-			},
-			body: JSON.stringify(payload),
-		}).then(async (res) => {
-			if (!res.ok) {
-				const err = await res.json().catch(() => ({}));
-				throw new Error(err.message || `Request failed with status ${res.status}`);
-			}
-			return res.json() as Promise<any>; // Should return the generated resume payload
-		});
-	},
+			body: JSON.stringify({ jd_match_id: payload.jd_match_id }),
+		}),
 
 	// 21. GET: /analytics/key-usage
 	fetchKeyUsage: (startDate?: string, endDate?: string) => {

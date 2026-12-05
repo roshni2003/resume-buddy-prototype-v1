@@ -49,6 +49,18 @@ export const Route = createFileRoute("/dashboard")({
 		const tokenAfterClear = getAuthToken();
 		const hasTokenAfterClear = isValidToken(tokenAfterClear);
 
+		// Clean ?token= from address bar only after storage has verified the token
+		if (urlToken && hasTokenAfterClear) {
+			try {
+				if (url.searchParams.has("token")) {
+					url.searchParams.delete("token");
+					window.history.replaceState({}, "", url.toString());
+				}
+			} catch {
+				// ignore
+			}
+		}
+
 		// If no valid token in storage and no token in URL, require Zuvy login
 		if (!hasTokenAfterClear && !hasUrlToken && !devBypass) {
 			const isLocalhost =
@@ -77,7 +89,28 @@ export const Route = createFileRoute("/dashboard")({
 
 function AuthGate({ showAuthHelp }: { showAuthHelp?: boolean }) {
 	const [secondsLeft, setSecondsLeft] = useState(Math.ceil(AUTH_GATE_TIMEOUT_MS / 1000));
+	const [pastedTokenInput, setPastedTokenInput] = useState("");
 	const currentOrigin = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+
+	const handleApplyPastedToken = async (e: React.FormEvent) => {
+		e.preventDefault();
+		let raw = pastedTokenInput.trim();
+		if (!raw) return;
+		try {
+			if (raw.includes("token=")) {
+				const parsed = new URL(raw.startsWith("http") ? raw : `https://example.com/?${raw.replace(/^\?/, "")}`);
+				raw = parsed.searchParams.get("token") || raw;
+			}
+		} catch {
+			// ignore URL parse error and validate raw string directly
+		}
+		if (!isValidToken(raw)) {
+			toast.error("Invalid or expired Zuvy token. Please copy a fresh token from Zuvy.");
+			return;
+		}
+		await persistAuthToken(raw);
+		window.location.reload();
+	};
 
 	useEffect(() => {
 		if (showAuthHelp) return;
@@ -158,6 +191,28 @@ function AuthGate({ showAuthHelp }: { showAuthHelp?: boolean }) {
 					>
 						Go to Zuvy Login
 					</button>
+
+					<form onSubmit={handleApplyPastedToken} className="w-full space-y-2 pt-2 border-t border-white/10">
+						<label className="block text-left text-xs text-white/70">
+							Or paste your Zuvy token / callback URL directly:
+						</label>
+						<div className="flex gap-2">
+							<input
+								type="text"
+								value={pastedTokenInput}
+								onChange={(e) => setPastedTokenInput(e.target.value)}
+								placeholder="eyJhb... or ?token=eyJhb..."
+								className="flex-1 rounded-md bg-black/50 border border-white/15 px-3 py-2 text-xs text-white placeholder:text-white/35 focus:outline-none focus:border-emerald-500 font-mono"
+							/>
+							<button
+								type="submit"
+								disabled={!pastedTokenInput.trim()}
+								className="px-3.5 py-2 rounded-md bg-white/10 hover:bg-white/20 disabled:opacity-40 text-xs font-semibold text-white transition-colors cursor-pointer"
+							>
+								Continue
+							</button>
+						</div>
+					</form>
 				</div>
 			</div>
 		);
@@ -605,9 +660,27 @@ function RouteComponent() {
 	const { theme } = useTheme();
 	const { backgroundTheme } = useSettingsStore();
 	const location = useLocation();
+	const [clientUnauth, setClientUnauth] = useState(false);
 
-	if (needsAuth) {
-		return <AuthGate showAuthHelp={showAuthHelp} />;
+	useEffect(() => {
+		if (typeof window === "undefined") return;
+		const url = new URL(window.location.href);
+		const devBypass = import.meta.env.DEV && url.searchParams.get("test") === "true";
+		const token = getAuthToken();
+		const urlToken = getUrlToken();
+		if (!devBypass && !isValidToken(token) && !isValidToken(urlToken)) {
+			const isLocalhost =
+				window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+			if (!isLocalhost) {
+				redirectToZuvyLogin(url.pathname + url.search + url.hash);
+			} else {
+				setClientUnauth(true);
+			}
+		}
+	}, [location.pathname]);
+
+	if (needsAuth || clientUnauth) {
+		return <AuthGate showAuthHelp={showAuthHelp || clientUnauth} />;
 	}
 
 	const isFullWidthRoute =

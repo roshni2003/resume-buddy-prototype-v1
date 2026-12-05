@@ -224,13 +224,18 @@ function UploadRouteComponent() {
 					const basics = data.basics || {};
 					const sections = data.sections || {};
 
+					const profileLinks = (sections.profiles?.items || [])
+						.map((p: any) => p.website?.url || p.username)
+						.filter(Boolean)
+						.join(", ");
+
 					contact = {
 						fullName: basics.name || "",
 						professionalTitle: basics.headline || "",
 						email: basics.email || "",
 						phone: basics.phone || "",
 						location: basics.location || "",
-						links: basics.website?.url || "",
+						links: profileLinks || basics.website?.url || "",
 						summary: data.summary?.content?.replace(/<[^>]+>/g, "") || "",
 					};
 
@@ -297,6 +302,22 @@ function UploadRouteComponent() {
 							category: "education",
 							description: grade ? `Score: ${grade}` : "",
 							points: grade ? [`Score: ${grade}`] : [],
+						});
+					}
+
+					// Extract volunteer entries
+					const volItems = sections.volunteer?.items || [];
+					for (const [idx, vol] of volItems.entries()) {
+						const rawVolDesc = vol.summary || vol.description || "";
+						const pts = parseHtmlBullets(rawVolDesc);
+						parsedEntries.push({
+							id: `vol_${Date.now()}_${idx}`,
+							title: vol.position || vol.organization || `Activity ${idx + 1}`,
+							organization: vol.organization || "",
+							dates: vol.period || vol.date || "",
+							category: "volunteer",
+							description: pts.join("\n") || rawVolDesc.replace(/<[^>]+>/g, " ").trim(),
+							points: pts,
 						});
 					}
 
