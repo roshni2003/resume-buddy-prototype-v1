@@ -16,11 +16,10 @@ import { ConfirmDialogProvider } from "@/hooks/use-confirm";
 import { PromptDialogProvider } from "@/hooks/use-prompt";
 import { getSession } from "@/integrations/auth/functions";
 import type { AuthSession } from "@/integrations/auth/types";
-import { client, type orpc } from "@/integrations/orpc/client";
+import { type orpc } from "@/integrations/orpc/client";
 import type { FeatureFlags } from "@/integrations/orpc/services/flags";
 import { persistAuthToken } from "@/utils/auth-token";
 import { getLocale, isRTL, type Locale, loadLocale } from "@/utils/locale";
-import { mixpanelService } from "@/utils/mixpanel";
 import { getTheme, type Theme } from "@/utils/theme";
 import appCss from "../styles/globals.css?url";
 
@@ -170,17 +169,12 @@ export const Route = createRootRouteWithContext<RouterContext>()({
 			}
 		};
 
-		const [theme, locale, session, flags] = await Promise.all([
+		const [theme, locale, session] = await Promise.all([
 			safeGetTheme(),
 			safeGetLocale(),
 			getSession().catch(() => null),
-			client.flags.get().catch(() => ({ disableSignups: false, disableEmailAuth: false })),
 		]);
-
-		// Always identify the user in mixpanel when we have a valid session
-		if (session?.user?.id) {
-			mixpanelService.identify(session.user.id, session.user);
-		}
+		const flags = { disableSignups: false, disableEmailAuth: false };
 
 		return { theme, locale, session, flags };
 	},

@@ -6,7 +6,7 @@ import { ErrorScreen } from "./components/layout/error-screen";
 import { LoadingScreen } from "./components/layout/loading-screen";
 import { NotFoundScreen } from "./components/layout/not-found-screen";
 import { getSession } from "./integrations/auth/functions";
-import { client, orpc } from "./integrations/orpc/client";
+import { orpc } from "./integrations/orpc/client";
 import { getQueryClient } from "./integrations/query/client";
 import { routeTree } from "./routeTree.gen";
 import { getLocale, loadLocale } from "./utils/locale";
@@ -31,12 +31,12 @@ export const getRouter = async () => {
 		}
 	};
 
-	const [theme, locale, session, flags] = await Promise.all([
+	const [theme, locale, session] = await Promise.all([
 		safeGetTheme(),
 		safeGetLocale(),
 		getSession().catch(() => null),
-		client.flags.get().catch(() => ({ disableSignups: false, disableEmailAuth: false })),
 	]);
+	const flags = { disableSignups: false, disableEmailAuth: false };
 
 	await loadLocale(locale);
 

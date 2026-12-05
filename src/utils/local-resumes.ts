@@ -2,6 +2,7 @@ import type { ResumeData } from "@/schema/resume/data";
 import { defaultResumeData } from "@/schema/resume/data";
 import { sampleResumeData } from "@/schema/resume/sample";
 import type { ResumeSummary } from "@/utils/api";
+import { getAuthToken, isValidToken } from "@/utils/auth-token";
 
 const LOCAL_STORAGE_KEY = "resume_buddy_v1_resumes";
 
@@ -9,12 +10,15 @@ export const isStandaloneMode = (): boolean => {
 	if (typeof window === "undefined") {
 		return process.env.VITE_STANDALONE_MODE !== "false";
 	}
-	// Check localStorage override first
+	// When authenticated with a real Zuvy JWT, always use Zuvy backend APIs instead of local-only mode.
+	if (isValidToken(getAuthToken())) {
+		return false;
+	}
+	// Check localStorage override
 	const localOverride = localStorage.getItem("VITE_STANDALONE_MODE");
 	if (localOverride !== null) {
 		return localOverride !== "false";
 	}
-	// In resume-buddy-v1, standalone mode is enabled by default unless explicitly disabled
 	if (import.meta.env.VITE_STANDALONE_MODE === "false" || import.meta.env.VITE_STANDALONE_MODE === false) {
 		return false;
 	}

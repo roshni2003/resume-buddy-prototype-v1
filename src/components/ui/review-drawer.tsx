@@ -9,6 +9,9 @@ import { cn } from "@/utils/style";
 
 type ReviewDrawerProps = {
 	result: FinalReviewResult;
+	open?: boolean;
+	onOpenChange?: (open: boolean) => void;
+	onNavigateSection?: (sectionId: string, targetField?: string) => void;
 };
 
 // ─── Keyword → Sidebar Section mapping ───────────────────────────────────────
@@ -242,10 +245,12 @@ function ReviewSection({
 }
 
 // ─── Main Drawer ──────────────────────────────────────────────────────────────
-export function ReviewDrawer({ result }: ReviewDrawerProps) {
-	const showDrawer = useResumeStore((state) => state.showReviewDrawer);
-	const setShowDrawer = useResumeStore((state) => state.setShowReviewDrawer);
+export function ReviewDrawer({ result, open, onOpenChange, onNavigateSection }: ReviewDrawerProps) {
+	const storeShowDrawer = useResumeStore((state) => state.showReviewDrawer);
+	const storeSetShowDrawer = useResumeStore((state) => state.setShowReviewDrawer);
 	const navigateToSection = useSectionStore((state) => state.navigateToSection);
+	const showDrawer = open !== undefined ? open : storeShowDrawer;
+	const setShowDrawer = onOpenChange ?? storeSetShowDrawer;
 	const verdict =
 		result.overall_score >= 60 ? "Looking Sharp" : result.overall_score >= 30 ? "Getting There" : "Needs Major Work";
 
@@ -254,7 +259,11 @@ export function ReviewDrawer({ result }: ReviewDrawerProps) {
 
 	const handleGoToField = (sectionId: string, targetField?: string) => {
 		setShowDrawer(false);
-		setTimeout(() => navigateToSection(sectionId, targetField), 300);
+		if (onNavigateSection) {
+			setTimeout(() => onNavigateSection(sectionId, targetField), 200);
+		} else {
+			setTimeout(() => navigateToSection(sectionId, targetField), 300);
+		}
 	};
 
 	return (

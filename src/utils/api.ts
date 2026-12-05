@@ -3,21 +3,19 @@ import { getAuthToken } from "@/utils/auth-token";
 import { defaultResumeData } from "@/schema/resume/data";
 import { isStandaloneMode, localResumeStore } from "@/utils/local-resumes";
 
-const VITE_AI_BASE_URL_DEV = (import.meta.env.VITE_AI_BASE_URL_DEV as string) || "";
+const DEFAULT_ZUVY_OPENAPI_BASE = "https://api.resume-builder.zuvy.org/api/openapi";
+const VITE_AI_BASE_URL_DEV = (
+	(import.meta.env.VITE_AI_BASE_URL_DEV as string) || DEFAULT_ZUVY_OPENAPI_BASE
+).replace(/\/$/, "");
+const ZUVY_API_ROOT_URL = VITE_AI_BASE_URL_DEV.replace(/\/openapi$/, "");
 
 export const UNAUTHORIZED_EVENT = "app:unauthorized";
 export const UNAUTHORIZED_FLAG_KEY = "app:unauthorized:pending";
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-	let url = path.startsWith("http") ? path : `${VITE_AI_BASE_URL_DEV}${path}`;
-	if (!url.startsWith("http")) {
-		if (typeof window !== "undefined") {
-			url = `${window.location.origin}${url.startsWith("/") ? "" : "/"}${url}`;
-		} else {
-			const baseUrl = process.env.APP_URL || "http://localhost:3000";
-			url = `${baseUrl}${url.startsWith("/") ? "" : "/"}${url}`;
-		}
-	}
+	const url = path.startsWith("http")
+		? path
+		: `${VITE_AI_BASE_URL_DEV}${path.startsWith("/") ? "" : "/"}${path}`;
 	const token = getAuthToken();
 
 	const isGet = !options.method || options.method.toUpperCase() === "GET";
@@ -297,7 +295,148 @@ export interface JDMatchResult {
 
 export interface JDMatchResponse {
 	success: boolean;
+	jd_match_id?: string;
 	jdMatch: JDMatchResult;
+}
+
+export type StorySectionType = "experience" | "project" | "education" | "volunteering";
+
+export type StoryInterviewMissingArea =
+	| "contribution"
+	| "outcome"
+	| "technical_contribution"
+	| "problem_solved"
+	| "result"
+	| "coursework_details"
+	| "achievement_or_grade"
+	| "initiative_details"
+	| "reach_or_impact";
+
+export interface ConductStoryInterviewBaseRequest {
+	story_id: string;
+	topic?: string;
+	conversation_history?: Array<{ role: "user" | "assistant"; content: string }>;
+	latest_answer: string;
+}
+
+export interface ConductExperienceStoryInterviewRequest extends ConductStoryInterviewBaseRequest {
+	role_title?: string;
+	company_name?: string;
+}
+
+export interface ConductProjectStoryInterviewRequest extends ConductStoryInterviewBaseRequest {
+	project_name?: string;
+	technologies_used?: string;
+}
+
+export interface ConductEducationStoryInterviewRequest extends ConductStoryInterviewBaseRequest {
+	degree_or_course?: string;
+	institution_name?: string;
+}
+
+export interface ConductVolunteeringStoryInterviewRequest extends ConductStoryInterviewBaseRequest {
+	organization_or_initiative?: string;
+}
+
+export interface ConductStoryInterviewResponse {
+	story_id: string;
+	topic: string;
+	role_title?: string | null;
+	company_name?: string | null;
+	project_name?: string | null;
+	technologies_used?: string | null;
+	degree_or_course?: string | null;
+	institution_name?: string | null;
+	organization_or_initiative?: string | null;
+	status: "valid" | "invalid_input" | "needs_more_info";
+	error_message: string | null;
+	missing_area: StoryInterviewMissingArea | null;
+	follow_up_question: string | null;
+	bullet_drafts: string[];
+	ready: boolean;
+	conversation_history: Array<{
+		sequence: number;
+		role: "user" | "assistant";
+		content: string;
+		status?: "valid" | "invalid_input" | "needs_more_info";
+		missingArea?: StoryInterviewMissingArea | null;
+		createdAt: string;
+	}>;
+	usage: {
+		input_tokens: number;
+		output_tokens: number;
+		total_tokens: number;
+	};
+}
+
+export type ConductExperienceStoryInterviewResponse = ConductStoryInterviewResponse;
+
+export interface StoryInterviewTurnPayload {
+	serial_no: number;
+	question_asked: string | null;
+	user_response: string;
+	ai_question: string | null;
+	status?: "valid" | "invalid_input" | "needs_more_info";
+	missing_area?: StoryInterviewMissingArea | null;
+}
+
+export interface StoryInterviewConversationPayload {
+	topic: string;
+	ready: boolean;
+	bullet_drafts?: string[];
+	turns: StoryInterviewTurnPayload[];
+}
+
+export interface SyncStoryInterviewRequest {
+	story_id: string;
+	interview_type?: StorySectionType;
+	role_title?: string;
+	company_name?: string;
+	interview_duration?: number;
+	input_tokens?: number;
+	output_tokens?: number;
+	total_tokens?: number;
+	conversations: StoryInterviewConversationPayload[];
+	bullet_drafts?: string[];
+}
+
+export interface SyncStoryInterviewResponse {
+	success: boolean;
+	story_id: string;
+	voice_session_id: string;
+	interview_type: StorySectionType;
+	key_name: string;
+	status: string;
+	conversations_count: number;
+	token_usage: {
+		input_tokens: number;
+		output_tokens: number;
+		total_tokens: number;
+		dollar_used: number;
+	};
+}
+
+function openApiAiPath(endpoint: string): string {
+	const clean = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+	return `${VITE_AI_BASE_URL_DEV}${VITE_AI_BASE_URL_DEV.endsWith("/openapi") ? "" : "/openapi"}/ai${clean}`;
+}
+
+function postStoryInterviewTurn<T extends ConductStoryInterviewBaseRequest>(endpoint: string, payload: T) {
+	const cleanBody: Record<string, unknown> = {
+		story_id: payload.story_id,
+		latest_answer: payload.latest_answer,
+		conversation_history: payload.conversation_history?.length ? payload.conversation_history : [],
+	};
+	for (const [k, v] of Object.entries(payload)) {
+		if (k === "story_id" || k === "latest_answer" || k === "conversation_history") continue;
+		if (typeof v === "string" && v.trim()) {
+			cleanBody[k] = v.trim();
+		}
+	}
+	return request<ConductStoryInterviewResponse>(openApiAiPath(endpoint), {
+		method: "POST",
+		body: JSON.stringify(cleanBody),
+	});
 }
 
 // ----- Helpers -----
@@ -857,9 +996,7 @@ export const api = {
 		type: "summary" | "ExperienceDescription" | "ProjectsDescription" | "FinalReview";
 		value: string;
 	}) => {
-		const path = VITE_AI_BASE_URL_DEV
-			? `${VITE_AI_BASE_URL_DEV.replace(/\/$/, "")}${VITE_AI_BASE_URL_DEV.endsWith("/openapi") ? "" : "/openapi"}/ai/generate-summary/${payload.resume_id}`
-			: `/api/openapi/ai/generate-summary/${payload.resume_id}`;
+		const path = openApiAiPath(`/generate-summary/${payload.resume_id}`);
 
 		return request<Record<string, string>>(path, {
 			method: "POST",
@@ -875,18 +1012,44 @@ export const api = {
 		story: string;
 		role?: string;
 		company?: string;
+		section_type?: StorySectionType;
 	}) => {
-		const path = VITE_AI_BASE_URL_DEV
-			? `${VITE_AI_BASE_URL_DEV.replace(/\/$/, "")}${VITE_AI_BASE_URL_DEV.endsWith("/openapi") ? "" : "/openapi"}/ai/story-to-bullet-points`
-			: "/api/openapi/ai/story-to-bullet-points";
+		const path = openApiAiPath("/story-to-bullet-points");
 
-		return request<{ bullets: string[] }>(path, {
+		return request<{ story_id: string; bullets: string[] }>(path, {
 			method: "POST",
 			body: JSON.stringify({
 				story: payload.story,
 				...(payload.role?.trim() ? { role: payload.role.trim() } : {}),
 				...(payload.company?.trim() ? { company: payload.company.trim() } : {}),
+				...(payload.section_type ? { section_type: payload.section_type } : {}),
 			}),
+		});
+	},
+
+	// 12b. POST: /api/openapi/ai/experience-story-interview
+	conductStoryInterview: (payload: ConductExperienceStoryInterviewRequest) =>
+		postStoryInterviewTurn("/experience-story-interview", payload),
+
+	// 12c. POST: /api/openapi/ai/project-story-interview
+	conductProjectStoryInterview: (payload: ConductProjectStoryInterviewRequest) =>
+		postStoryInterviewTurn("/project-story-interview", payload),
+
+	// 12d. POST: /api/openapi/ai/volunteering-story-interview
+	conductVolunteeringStoryInterview: (payload: ConductVolunteeringStoryInterviewRequest) =>
+		postStoryInterviewTurn("/volunteering-story-interview", payload),
+
+	// 12e. POST: /api/openapi/ai/education-story-interview
+	conductEducationStoryInterview: (payload: ConductEducationStoryInterviewRequest) =>
+		postStoryInterviewTurn("/education-story-interview", payload),
+
+	// 12f. POST: /api/openapi/ai/story-interview/sync
+	syncStoryInterview: (payload: SyncStoryInterviewRequest) => {
+		const path = openApiAiPath("/story-interview/sync");
+
+		return request<SyncStoryInterviewResponse>(path, {
+			method: "POST",
+			body: JSON.stringify(payload),
 		});
 	},
 
@@ -908,42 +1071,35 @@ export const api = {
 	},
 
 	// 16. POST: /ai/jd-match
-	// NOTE: VITE_AI_BASE_URL_DEV ends with /openapi but jd-match lives at /api/ai/jd-match.
-	// We derive the correct base by removing the trailing /openapi segment.
-	jdMatch: (payload: { resume_id: string; jd_text: string }) => {
-		const baseUrl = VITE_AI_BASE_URL_DEV.replace(/\/openapi$/, "");
-		const token = getAuthToken();
-		return fetch(`${baseUrl}/ai/jd-match`, {
+	jdMatch: (payload: { resume_id: string; jd_text: string }) =>
+		request<JDMatchResponse>(`${ZUVY_API_ROOT_URL}/ai/jd-match`, {
 			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				...(token ? { Authorization: `Bearer ${token}` } : {}),
-			},
 			body: JSON.stringify(payload),
-		}).then(async (res) => {
-			if (!res.ok) {
-				const err = await res.json().catch(() => ({}));
-				throw new Error(err.message || `Request failed with status ${res.status}`);
-			}
-			return res.json() as Promise<JDMatchResponse>;
-		});
-	},
+		}),
+
 	// 17. POST: /ai/jd-match-upload
 	jdMatchUpload: (payload: { resume_upload: File; jd_text: string }) => {
-		const baseUrl = VITE_AI_BASE_URL_DEV.replace(/\/openapi$/, "");
 		const token = getAuthToken();
-
 		const formData = new FormData();
 		formData.append("resume_upload", payload.resume_upload);
 		formData.append("jd_text", payload.jd_text);
 
-		return fetch(`${baseUrl}/ai/jd-match-upload`, {
+		return fetch(`${ZUVY_API_ROOT_URL}/ai/jd-match-upload`, {
 			method: "POST",
 			headers: {
 				...(token ? { Authorization: `Bearer ${token}` } : {}),
 			},
 			body: formData,
 		}).then(async (res) => {
+			if (res.status === 401) {
+				if (typeof window !== "undefined" && token) {
+					try {
+						window.sessionStorage.setItem(UNAUTHORIZED_FLAG_KEY, "1");
+					} catch { /* ignore */ }
+					window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT, { detail: { url: `${ZUVY_API_ROOT_URL}/ai/jd-match-upload` } }));
+				}
+				throw new Error("Unauthorized");
+			}
 			if (!res.ok) {
 				const err = await res.json().catch(() => ({}));
 				throw new Error(err.message || `Request failed with status ${res.status}`);
@@ -954,19 +1110,26 @@ export const api = {
 
 	// 18. POST: /ai/resume-upload
 	resumeUpload: (payload: { resume_upload: File }) => {
-		const baseUrl = VITE_AI_BASE_URL_DEV.replace(/\/openapi$/, "");
 		const token = getAuthToken();
-
 		const formData = new FormData();
 		formData.append("resume_upload", payload.resume_upload);
 
-		return fetch(`${baseUrl}/ai/resume-upload`, {
+		return fetch(`${ZUVY_API_ROOT_URL}/ai/resume-upload`, {
 			method: "POST",
 			headers: {
 				...(token ? { Authorization: `Bearer ${token}` } : {}),
 			},
 			body: formData,
 		}).then(async (res) => {
+			if (res.status === 401) {
+				if (typeof window !== "undefined" && token) {
+					try {
+						window.sessionStorage.setItem(UNAUTHORIZED_FLAG_KEY, "1");
+					} catch { /* ignore */ }
+					window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT, { detail: { url: `${ZUVY_API_ROOT_URL}/ai/resume-upload` } }));
+				}
+				throw new Error("Unauthorized");
+			}
 			if (!res.ok) {
 				const err = await res.json().catch(() => ({}));
 				throw new Error(err.message || `Request failed with status ${res.status}`);
@@ -976,44 +1139,18 @@ export const api = {
 	},
 
 	// 19. POST: /ai/onboarding-jd-match
-	onboardingJdMatch: (payload: { jd_text: string; onboarding_questions: any; onboarding_answers: any }) => {
-		const baseUrl = VITE_AI_BASE_URL_DEV.replace(/\/openapi$/, "");
-		const token = getAuthToken();
-		return fetch(`${baseUrl}/ai/onboarding-jd-match`, {
+	onboardingJdMatch: (payload: { jd_text: string; onboarding_questions: any; onboarding_answers: any }) =>
+		request<any>(`${ZUVY_API_ROOT_URL}/ai/onboarding-jd-match`, {
 			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				...(token ? { Authorization: `Bearer ${token}` } : {}),
-			},
 			body: JSON.stringify(payload),
-		}).then(async (res) => {
-			if (!res.ok) {
-				const err = await res.json().catch(() => ({}));
-				throw new Error(err.message || `Request failed with status ${res.status}`);
-			}
-			return res.json() as Promise<any>; // Should return jd_match_id and report
-		});
-	},
+		}),
 
 	// 20. POST: /ai/tailor-resume
-	tailorResume: (payload: { jd_match_id: string; template?: string }) => {
-		const baseUrl = VITE_AI_BASE_URL_DEV.replace(/\/openapi$/, "");
-		const token = getAuthToken();
-		return fetch(`${baseUrl}/ai/tailor-resume`, {
+	tailorResume: (payload: { jd_match_id: string; template?: string }) =>
+		request<any>(`${ZUVY_API_ROOT_URL}/ai/tailor-resume`, {
 			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				...(token ? { Authorization: `Bearer ${token}` } : {}),
-			},
-			body: JSON.stringify(payload),
-		}).then(async (res) => {
-			if (!res.ok) {
-				const err = await res.json().catch(() => ({}));
-				throw new Error(err.message || `Request failed with status ${res.status}`);
-			}
-			return res.json() as Promise<any>; // Should return the generated resume payload
-		});
-	},
+			body: JSON.stringify({ jd_match_id: payload.jd_match_id }),
+		}),
 
 	// 21. GET: /analytics/key-usage
 	fetchKeyUsage: (startDate?: string, endDate?: string) => {

@@ -40,18 +40,31 @@ import {
 	Pencil,
 	Undo2,
 	RotateCcw,
+	Loader2,
 } from "lucide-react";
+import { motion } from "framer-motion";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { zodValidator } from "@tanstack/zod-adapter";
 import { useState, useEffect, useRef } from "react";
 import z from "zod";
 import { localResumeStore } from "@/utils/local-resumes";
-import { api } from "@/utils/api";
+import {
+	api,
+	type StoryInterviewConversationPayload,
+	type StoryInterviewTurnPayload,
+	type StorySectionType,
+} from "@/utils/api";
 import { slugify } from "@/utils/string";
 import { templates } from "@/dialogs/resume/template/data";
 import { defaultResumeData, type ResumeData } from "@/schema/resume/data";
 import { cn } from "@/utils/style";
 import { InlineEditableText } from "@/components/resume/shared/inline-editable-text";
+import { ReviewDrawer } from "@/components/ui/review-drawer";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import previewStyles from "@/components/resume/preview.module.css";
+import { AnimatedEyes, DeadEyes } from "@/routes/builder/$resumeId/-components/animated-eyes";
+import type { FinalReviewResult } from "@/components/resume/store/resume";
+import { useAuth } from "@/hooks/useAuth";
 import {
 	isValidEmail,
 	isValidOptionalPhone,
@@ -68,7 +81,8 @@ import { voiceAssistant, formatAchievementBullet } from "@/utils/voice-assistant
 import {
 	generateBulletsWithDeepSeek,
 	extractTopicsFromStory,
-	generateFollowUpQuestionForTopic,
+	conductStoryInterviewBySection,
+	syncStoryInterviewSession,
 	detectExperienceLevel,
 } from "@/utils/deepseek-client";
 import { getStoredUserProfile } from "@/utils/auth-token";
@@ -85,6 +99,134 @@ export const Route = createFileRoute("/dashboard/resumes/guided-story")({
 
 type WorkspaceTab = "plan" | "stories" | "details" | "export";
 type OutlineCategory = "work" | "projects" | "education" | "volunteer";
+
+const STORY_INTERVIEW_STORAGE_KEY = "resume_buddy_story_interview_session";
+const MAX_FINAL_REVIEW_ATTEMPTS = 2;
+
+/**
+ * Shared Final Review CTA button with animated/dead eye status and daily 2-attempt limit tooltip.
+ */
+function FinalReviewButton({
+	isRunning,
+	reviewAttempts,
+	onClick,
+	label,
+	className,
+	hideLabelOnMobile = false,
+	dataTour,
+}: {
+	isRunning: boolean;
+	reviewAttempts: number;
+	onClick: () => void;
+	label: string;
+	className?: string;
+	hideLabelOnMobile?: boolean;
+	dataTour?: string;
+}) {
+	const limitReached = reviewAttempts >= MAX_FINAL_REVIEW_ATTEMPTS;
+
+	return (
+		<Tooltip>
+			<TooltipTrigger asChild>
+				<div
+					className={cn("shrink-0", limitReached && "cursor-not-allowed")}
+					onClick={() => {
+						if (!isRunning && limitReached) {
+							toast.error("🚫 Review limit reached. Resets at 12 AM.");
+						}
+					}}
+				>
+					<button
+						type="button"
+						disabled={isRunning || limitReached}
+						onClick={onClick}
+						data-tour={dataTour}
+						className={cn(
+							"inline-flex items-center gap-2 rounded-xl font-bold border-0 shadow-sm transition-all duration-300",
+							limitReached
+								? "!bg-gray-400 !text-white hover:!bg-gray-400 cursor-not-allowed pointer-events-none"
+								: "bg-gradient-to-r from-indigo-600 to-purple-600 text-white hover:from-indigo-700 hover:to-purple-700 cursor-pointer active:scale-95",
+							isRunning && "scale-[0.98] brightness-90 pointer-events-none",
+							className
+						)}
+					>
+						{isRunning ? (
+							<Loader2 className="size-4 animate-spin" />
+						) : limitReached ? (
+							<DeadEyes />
+						) : (
+							<motion.div whileHover={{ scale: 1.1 }}>
+								<AnimatedEyes />
+							</motion.div>
+						)}
+						<span className={hideLabelOnMobile ? "hidden sm:inline" : undefined}>{label}</span>
+					</button>
+				</div>
+			</TooltipTrigger>
+			{reviewAttempts === 1 && <TooltipContent>⚠️ One attempt left only!</TooltipContent>}
+			{limitReached && <TooltipContent>🚫 Review limit reached. Resets at 12 AM.</TooltipContent>}
+		</Tooltip>
+	);
+}
+
+function mapCategoryToSectionType(category?: OutlineCategory): StorySectionType {
+	if (category === "projects") return "project";
+	if (category === "education") return "education";
+	if (category === "volunteer") return "volunteering";
+	return "experience";
+}
+
+interface TopicTokenUsage {
+	input_tokens: number;
+	output_tokens: number;
+	total_tokens: number;
+}
+
+function extractTurnTokenUsage(
+	usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number } | null
+): TopicTokenUsage {
+	const input_tokens = Number(usage?.input_tokens || 0);
+	const output_tokens = Number(usage?.output_tokens || 0);
+	const rawTotal = Number(usage?.total_tokens || 0);
+	const total_tokens = rawTotal > 0 ? rawTotal : input_tokens + output_tokens;
+	return { input_tokens, output_tokens, total_tokens };
+}
+
+function addTopicTokenUsage(prev: TopicTokenUsage | undefined, turn: TopicTokenUsage): TopicTokenUsage {
+	return {
+		input_tokens: (prev?.input_tokens || 0) + turn.input_tokens,
+		output_tokens: (prev?.output_tokens || 0) + turn.output_tokens,
+		total_tokens: (prev?.total_tokens || 0) + turn.total_tokens,
+	};
+}
+
+interface StoredTopicConversation {
+	topic: string;
+	ready: boolean;
+	bullet_drafts: string[];
+	turns: StoryInterviewTurnPayload[];
+	apiHistory: Array<{ role: "user" | "assistant"; content: string }>;
+	tokenUsage?: TopicTokenUsage;
+}
+
+interface StoryInterviewSessionState {
+	storyId: string;
+	entryId: string;
+	interviewType: StorySectionType;
+	roleTitle: string;
+	companyName: string;
+	startedAt: number;
+	inputTokens: number;
+	outputTokens: number;
+	totalTokens: number;
+	extractedTopics: Array<{ id: string; text: string; selected: boolean }>;
+	drilldownTopicIndex: number;
+	currentTopicQuestion: string;
+	currentTopicStatus: "valid" | "invalid_input" | "needs_more_info" | null;
+	currentMissingArea: string | null;
+	currentErrorMessage: string | null;
+	conversations: Record<string, StoredTopicConversation>;
+}
 
 interface OutlineEntry {
 	id: string;
@@ -122,6 +264,11 @@ interface StoryItem {
 export function GuidedStoryRoute() {
 	const navigate = useNavigate();
 	const search = Route.useSearch();
+	const { logout } = useAuth();
+	const [isRunningFinalReview, setIsRunningFinalReview] = useState(false);
+	const [finalReviewResult, setFinalReviewResult] = useState<FinalReviewResult | null>(null);
+	const [showFinalReviewDrawer, setShowFinalReviewDrawer] = useState(false);
+	const [reviewAttempts, setReviewAttempts] = useState<number>(0);
 
 	// Wizard Stages: direction (Step 1) -> outline (Step 2) -> plan (Step 3 / Editor)
 	const [wizardStep, setWizardStep] = useState<"direction" | "outline" | "plan">(() => {
@@ -318,6 +465,7 @@ export function GuidedStoryRoute() {
 			try {
 				localStorage.removeItem("resume_buddy_guided_story_draft");
 				localStorage.removeItem("resume_buddy_outline_entries");
+				localStorage.removeItem(STORY_INTERVIEW_STORAGE_KEY);
 			} catch { }
 		}
 	}, [isStartingFresh]);
@@ -491,6 +639,43 @@ export function GuidedStoryRoute() {
 		} catch { }
 		return null;
 	});
+
+	const readDailyReviewAttempts = (key: string): number => {
+		if (typeof window === "undefined") return 0;
+		const attemptsKey = `resume-review-attempts-${key}`;
+		const resetKey = `resume-review-reset-date-${key}`;
+		const today = new Date().toDateString();
+		const savedResetDate = localStorage.getItem(resetKey);
+		if (savedResetDate !== today) {
+			localStorage.setItem(attemptsKey, JSON.stringify(0));
+			localStorage.setItem(resetKey, today);
+			return 0;
+		}
+		try {
+			const parsed = Number(JSON.parse(localStorage.getItem(attemptsKey) || "0"));
+			return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+		} catch {
+			return 0;
+		}
+	};
+
+	const saveDailyReviewAttempts = (key: string, attempts: number) => {
+		if (typeof window === "undefined") return;
+		const today = new Date().toDateString();
+		localStorage.setItem(`resume-review-attempts-${key}`, JSON.stringify(attempts));
+		localStorage.setItem(`resume-review-reset-date-${key}`, today);
+	};
+
+	useEffect(() => {
+		const activeKey = createdResumeId || search?.resumeId || "guided-draft";
+		const draftCount = readDailyReviewAttempts("guided-draft");
+		const resumeCount = activeKey === "guided-draft" ? draftCount : readDailyReviewAttempts(activeKey);
+		const syncedCount = activeKey !== "guided-draft" && draftCount > resumeCount ? draftCount : resumeCount;
+		if (activeKey !== "guided-draft" && syncedCount > resumeCount) {
+			saveDailyReviewAttempts(activeKey, syncedCount);
+		}
+		setReviewAttempts(syncedCount);
+	}, [createdResumeId, search?.resumeId]);
 	const [pictureUrl, setPictureUrl] = useState("");
 	const [showPicture, setShowPicture] = useState(true);
 	const [pictureShape, setPictureShape] = useState<"circle" | "rounded" | "square">("circle");
@@ -548,6 +733,75 @@ export function GuidedStoryRoute() {
 	const [drilldownTopicIndex, setDrilldownTopicIndex] = useState(0);
 	const [currentTopicQuestion, setCurrentTopicQuestion] = useState("");
 	const [isLoadingTopicQuestion, setIsLoadingTopicQuestion] = useState(false);
+	const [isSyncingInterview, setIsSyncingInterview] = useState(false);
+	const [interviewSyncError, setInterviewSyncError] = useState<string | null>(null);
+	const [storyInterviewSession, setStoryInterviewSession] = useState<StoryInterviewSessionState | null>(() => {
+		if (typeof window === "undefined" || isStartingFresh || search?.resumeId) return null;
+		if (search?.step !== "plan") return null;
+		try {
+			const saved = localStorage.getItem(STORY_INTERVIEW_STORAGE_KEY);
+			if (saved) return JSON.parse(saved) as StoryInterviewSessionState;
+		} catch { }
+		return null;
+	});
+	const storyInterviewSessionRef = useRef<StoryInterviewSessionState | null>(storyInterviewSession);
+	const [interviewTokenUsage, setInterviewTokenUsage] = useState<{
+		inputTokens: number;
+		outputTokens: number;
+		totalTokens: number;
+	}>(() => ({
+		inputTokens: storyInterviewSession?.inputTokens || 0,
+		outputTokens: storyInterviewSession?.outputTokens || 0,
+		totalTokens: storyInterviewSession?.totalTokens || 0,
+	}));
+
+	const persistStoryInterviewSession = (nextSession: StoryInterviewSessionState | null) => {
+		storyInterviewSessionRef.current = nextSession;
+		setStoryInterviewSession(nextSession);
+		setInterviewTokenUsage({
+			inputTokens: nextSession?.inputTokens || 0,
+			outputTokens: nextSession?.outputTokens || 0,
+			totalTokens: nextSession?.totalTokens || 0,
+		});
+		if (typeof window !== "undefined") {
+			try {
+				if (nextSession) {
+					localStorage.setItem(STORY_INTERVIEW_STORAGE_KEY, JSON.stringify(nextSession));
+				} else {
+					localStorage.removeItem(STORY_INTERVIEW_STORAGE_KEY);
+				}
+			} catch (err) {
+				console.warn("Failed to persist story interview session:", err);
+			}
+		}
+	};
+
+	const resetStoryInterviewState = () => {
+		persistStoryInterviewSession(null);
+		setInterviewTokenUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
+		setExtractedTopics([]);
+		setDrilldownTopicIndex(0);
+		setCurrentTopicQuestion("");
+		setExperienceInputText("");
+		setInterviewSyncError(null);
+		setInterviewActiveEntryId(null);
+		setStoriesViewMode("overview");
+	};
+
+	// Hydrate topic checklist & drilldown state if an unfinished interview session was restored from localStorage
+	useEffect(() => {
+		if (!storyInterviewSession) return;
+		if (extractedTopics.length === 0 && storyInterviewSession.extractedTopics?.length > 0) {
+			setExtractedTopics(storyInterviewSession.extractedTopics);
+			setDrilldownTopicIndex(storyInterviewSession.drilldownTopicIndex || 0);
+			if (storyInterviewSession.currentTopicQuestion) {
+				setCurrentTopicQuestion(storyInterviewSession.currentTopicQuestion);
+			}
+			if (storyInterviewSession.entryId && !interviewActiveEntryId) {
+				setInterviewActiveEntryId(storyInterviewSession.entryId);
+			}
+		}
+	}, [storyInterviewSession]);
 
 	// Quick Add Dialog for Projects / Volunteering / Education from Stories Overview
 	const [quickAddSectionModalOpen, setQuickAddSectionModalOpen] = useState(false);
@@ -1028,6 +1282,104 @@ export function GuidedStoryRoute() {
 		} catch (err: any) {
 			console.warn("Backend summary generation failed:", err);
 			toast.error(err?.message || "Failed to generate summary from backend AI.", { id: toastId });
+		}
+	};
+
+	const handleFinalReviewWithAI = async () => {
+		if (isRunningFinalReview) return;
+
+		const attemptKey = createdResumeId || search?.resumeId || "guided-draft";
+		const currentAttempts = readDailyReviewAttempts(attemptKey);
+		if (currentAttempts !== reviewAttempts) {
+			setReviewAttempts(currentAttempts);
+		}
+
+		if (currentAttempts >= MAX_FINAL_REVIEW_ATTEMPTS) {
+			toast.error("🚫 Review limit reached. Resets at 12 AM.");
+			return;
+		}
+
+		// Ensure the live resume preview is visible so the user sees the scanning overlay
+		if (hideResumePreview) {
+			setHideResumePreview(false);
+		}
+
+		setIsRunningFinalReview(true);
+		const toastId = toast.loading("AI is reviewing your resume...", {
+			description: "Looking for improvements in layout, spacing, and content.",
+		});
+
+		try {
+			const activeId = await ensureBackendResumeId();
+			if (!activeId) {
+				toast.error("Could not obtain a valid resume ID from backend.", { id: toastId });
+				return;
+			}
+
+			const nextAttempts = Math.min(MAX_FINAL_REVIEW_ATTEMPTS, currentAttempts + 1);
+			setReviewAttempts(nextAttempts);
+			saveDailyReviewAttempts(attemptKey, nextAttempts);
+			if (activeId !== attemptKey) {
+				saveDailyReviewAttempts(activeId, nextAttempts);
+			}
+
+			// Sync latest edits to backend DB before FinalReview inspects the resume
+			const resumePayload = buildResumeDataFromState();
+			try {
+				await api.updateResume(activeId, { data: resumePayload });
+			} catch {
+				// Non-fatal; continue to FinalReview
+			}
+
+			const response = await api.generateAIContent({
+				resume_id: activeId,
+				type: "FinalReview",
+				value: "string",
+			});
+
+			const reviewRaw = response?.FinalReview ?? Object.values(response || {})[0];
+			if (!reviewRaw) {
+				throw new Error("No review result received from backend AI.");
+			}
+
+			let parsedRaw: any = reviewRaw;
+			if (typeof reviewRaw === "string") {
+				const cleanedJson = reviewRaw
+					.replace(/^```(?:json)?\s*/i, "")
+					.replace(/\s*```$/i, "")
+					.trim();
+				parsedRaw = JSON.parse(cleanedJson);
+			}
+
+			if (!parsedRaw || typeof parsedRaw !== "object") {
+				throw new Error("Invalid review format received from backend AI.");
+			}
+
+			const normalized: FinalReviewResult = {
+				overall_score: Number(parsedRaw.overall_score ?? 0),
+				critical: Array.isArray(parsedRaw.critical) ? parsedRaw.critical : [],
+				important: Array.isArray(parsedRaw.important) ? parsedRaw.important : [],
+				suggestions: Array.isArray(parsedRaw.suggestions) ? parsedRaw.suggestions : [],
+				strengths: Array.isArray(parsedRaw.strengths) ? parsedRaw.strengths : [],
+				detailed_checks: parsedRaw.detailed_checks || {
+					photo_verdict: "",
+					link_status: "",
+					grammar_tense: "",
+				},
+				final_verdict: parsedRaw.final_verdict || "NEEDS_MINOR_FIXES",
+			};
+
+			setFinalReviewResult(normalized);
+			setShowFinalReviewDrawer(true);
+			toast.success("Final Review complete!", {
+				id: toastId,
+				description: `Overall Score: ${normalized.overall_score}/100`,
+			});
+		} catch (err: any) {
+			console.warn("Final Review API failed:", err);
+			toast.error(err?.message || "Final Review failed. Please try again.", { id: toastId });
+		} finally {
+			setIsRunningFinalReview(false);
 		}
 	};
 
@@ -1884,11 +2236,12 @@ export function GuidedStoryRoute() {
 		const safeTitle = targetEntry?.title?.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim() || targetRole || "Experience";
 
 		try {
-			// Extract distinct topics/items via backend /api/openapi/ai/story-to-bullet-points
-			const extracted = await extractTopicsFromStory(
+			// Extract distinct topics/items + story_id via backend /api/openapi/ai/story-to-bullet-points
+			const { storyId, topics: extracted } = await extractTopicsFromStory(
 				safeTitle,
 				safeOrg,
-				trimmed
+				trimmed,
+				mapCategoryToSectionType(targetEntry?.category)
 			);
 
 			if (!extracted || extracted.length === 0) {
@@ -1903,6 +2256,28 @@ export function GuidedStoryRoute() {
 			}));
 
 			setExtractedTopics(topicItems);
+			setInterviewSyncError(null);
+			setCurrentTopicQuestion("");
+
+			// Store story_id & initial interview session state in localStorage + React state
+			persistStoryInterviewSession({
+				storyId,
+				entryId: targetEntry?.id || entryId,
+				interviewType: mapCategoryToSectionType(targetEntry?.category),
+				roleTitle: safeTitle,
+				companyName: safeOrg || "",
+				startedAt: Date.now(),
+				inputTokens: 0,
+				outputTokens: 0,
+				totalTokens: 0,
+				extractedTopics: topicItems,
+				drilldownTopicIndex: 0,
+				currentTopicQuestion: "",
+				currentTopicStatus: null,
+				currentMissingArea: null,
+				currentErrorMessage: null,
+				conversations: {},
+			});
 
 			// Also update outlineEntry answers
 			setExperienceAnswers((prev) => ({
@@ -1968,30 +2343,334 @@ export function GuidedStoryRoute() {
 		}
 	};
 
+	// Project completed bullet drafts onto outlineEntries + stories and clear localStorage session
+	const projectBulletsToResume = (
+		targetEntry: OutlineEntry,
+		draftedBullets: string[],
+		lastContribution: string
+	) => {
+		const cleanBullets = Array.from(
+			new Set(draftedBullets.map((b) => String(b).trim()).filter(Boolean))
+		);
+		if (cleanBullets.length === 0) return;
+
+		setOutlineEntries((prev) =>
+			prev.map((e) => {
+				if (e.id === targetEntry.id) {
+					const existing = e.points || [];
+					return {
+						...e,
+						points: Array.from(new Set([...existing, ...cleanBullets])),
+					};
+				}
+				return e;
+			})
+		);
+
+		setStories((prev) => {
+			const title = targetEntry.title;
+			const existingIndex = prev.findIndex(
+				(s) => s.id === `story_${targetEntry.id}` || s.companyOrProject.toLowerCase().includes(title.toLowerCase())
+			);
+			if (existingIndex >= 0) {
+				const existing = prev[existingIndex];
+				const updatedList = [...prev];
+				updatedList[existingIndex] = {
+					...existing,
+					finalBullets: Array.from(new Set([...existing.finalBullets, ...cleanBullets])),
+				};
+				return updatedList;
+			}
+			return [
+				{
+					id: `story_${targetEntry.id}`,
+					companyOrProject: targetEntry.organization ? `${title} at ${targetEntry.organization}` : title,
+					type: targetEntry.category === "projects" ? "project" : "work",
+					role: title,
+					contribution: lastContribution,
+					problem: "",
+					approach: "",
+					evidenceResult: "",
+					finalBullets: cleanBullets,
+					status: "approved",
+				},
+				...prev,
+			];
+		});
+	};
+
+	// Sync all localStorage/state interview conversations via 3rd API & project resulting bullets onto the resume
+	const finalizeAndSyncExperienceInterview = async (
+		sessionSnapshot: StoryInterviewSessionState,
+		targetEntry: OutlineEntry
+	) => {
+		const selectedIds = new Set(
+			sessionSnapshot.extractedTopics.filter((t) => t.selected).map((t) => t.id)
+		);
+		const orderedConvs: StoredTopicConversation[] = [];
+		for (const topic of sessionSnapshot.extractedTopics) {
+			if (!selectedIds.has(topic.id)) continue;
+			const conv = sessionSnapshot.conversations[topic.id];
+			if (conv && conv.turns.length > 0) {
+				orderedConvs.push(conv);
+			}
+		}
+		if (orderedConvs.length === 0) {
+			for (const conv of Object.values(sessionSnapshot.conversations)) {
+				if (conv.turns.length > 0) orderedConvs.push(conv);
+			}
+		}
+
+		if (orderedConvs.length === 0) {
+			resetStoryInterviewState();
+			toast.info("All points explored! Returning to overview.");
+			return;
+		}
+
+		// Compute combined token usage across all extracted point conversations + session counters
+		const allConvs = Object.values(sessionSnapshot.conversations || {});
+		const sumByTopics = allConvs.reduce(
+			(acc, conv) => ({
+				input: acc.input + (conv.tokenUsage?.input_tokens || 0),
+				output: acc.output + (conv.tokenUsage?.output_tokens || 0),
+				total: acc.total + (conv.tokenUsage?.total_tokens || 0),
+			}),
+			{ input: 0, output: 0, total: 0 }
+		);
+		const combinedInputTokens = Math.max(sessionSnapshot.inputTokens || 0, sumByTopics.input);
+		const combinedOutputTokens = Math.max(sessionSnapshot.outputTokens || 0, sumByTopics.output);
+		const rawCombinedTotal = Math.max(sessionSnapshot.totalTokens || 0, sumByTopics.total);
+		const combinedTotalTokens =
+			rawCombinedTotal > 0 ? rawCombinedTotal : combinedInputTokens + combinedOutputTokens;
+
+		const conversationsPayload: StoryInterviewConversationPayload[] = orderedConvs.map((c) => ({
+			topic: c.topic,
+			ready: c.ready,
+			bullet_drafts: c.bullet_drafts || [],
+			turns: c.turns,
+		}));
+
+		const allDraftedBullets = Array.from(
+			new Set(
+				conversationsPayload
+					.flatMap((c) => c.bullet_drafts || [])
+					.map((b) => String(b).trim())
+					.filter(Boolean)
+			)
+		);
+
+		const lastUserTurn = orderedConvs[orderedConvs.length - 1]?.turns.slice(-1)[0];
+		const durationSeconds = Math.max(1, Math.round((Date.now() - (sessionSnapshot.startedAt || Date.now())) / 1000));
+
+		setIsSyncingInterview(true);
+		setInterviewSyncError(null);
+		try {
+			await syncStoryInterviewSession({
+				story_id: sessionSnapshot.storyId,
+				interview_type: sessionSnapshot.interviewType || "experience",
+				role_title: sessionSnapshot.roleTitle || undefined,
+				company_name: sessionSnapshot.companyName || undefined,
+				interview_duration: durationSeconds,
+				input_tokens: combinedInputTokens,
+				output_tokens: combinedOutputTokens,
+				total_tokens: combinedTotalTokens,
+				conversations: conversationsPayload,
+				...(allDraftedBullets.length > 0 ? { bullet_drafts: allDraftedBullets } : {}),
+			});
+
+			projectBulletsToResume(
+				targetEntry,
+				allDraftedBullets,
+				lastUserTurn?.user_response || targetEntry.description || ""
+			);
+
+			// Reset all interview & token React states + localStorage back to 0 for next story
+			resetStoryInterviewState();
+			toast.success(
+				allDraftedBullets.length > 0
+					? `Added ${allDraftedBullets.length} refined bullet(s) to ${targetEntry.title}!`
+					: "Interview synced successfully!"
+			);
+		} catch (err: any) {
+			const msg = err?.message || "Failed to sync interview responses to backend.";
+			console.warn("Story interview sync failed:", err);
+			setInterviewSyncError(msg);
+			toast.error(msg);
+		} finally {
+			setIsSyncingInterview(false);
+		}
+	};
+
+	// Begin or resume follow-up interview for a specific extracted topic via 2nd API
+	const beginFollowUpForTopic = async (
+		topicIdx: number,
+		selectedTopics: Array<{ id: string; text: string; selected: boolean }>,
+		sessionSnapshot: StoryInterviewSessionState,
+		targetEntry: OutlineEntry
+	): Promise<void> => {
+		if (topicIdx >= selectedTopics.length) {
+			setIsLoadingTopicQuestion(false);
+			await finalizeAndSyncExperienceInterview(sessionSnapshot, targetEntry);
+			return;
+		}
+
+		const topic = selectedTopics[topicIdx];
+		const existingConv = sessionSnapshot.conversations[topic.id];
+
+		// If already marked valid & ready, skip forward automatically
+		if (existingConv?.ready) {
+			return beginFollowUpForTopic(topicIdx + 1, selectedTopics, sessionSnapshot, targetEntry);
+		}
+
+		setDrilldownTopicIndex(topicIdx);
+
+		// If in-progress turns exist locally with an unanswered follow-up question, resume directly
+		if (existingConv && existingConv.turns.length > 0) {
+			const lastTurn = existingConv.turns[existingConv.turns.length - 1];
+			if (lastTurn?.ai_question) {
+				const updated: StoryInterviewSessionState = {
+					...sessionSnapshot,
+					drilldownTopicIndex: topicIdx,
+					currentTopicQuestion: lastTurn.ai_question,
+					currentTopicStatus: lastTurn.status || "needs_more_info",
+					currentMissingArea: lastTurn.missing_area || null,
+					currentErrorMessage: null,
+				};
+				persistStoryInterviewSession(updated);
+				setCurrentTopicQuestion(lastTurn.ai_question);
+				setIsLoadingTopicQuestion(false);
+				speakText(lastTurn.ai_question);
+				return;
+			}
+		}
+
+		setIsLoadingTopicQuestion(true);
+		setInterviewSyncError(null);
+
+		try {
+			const sectionType = sessionSnapshot.interviewType || mapCategoryToSectionType(targetEntry.category);
+			const res = await conductStoryInterviewBySection(sectionType, {
+				story_id: sessionSnapshot.storyId,
+				topic: topic.text,
+				title: sessionSnapshot.roleTitle,
+				subtitle: sessionSnapshot.companyName,
+				technologies:
+					sectionType === "project"
+						? sessionSnapshot.companyName || (skillsList.length > 0 ? skillsList.slice(0, 8).join(", ") : undefined)
+						: undefined,
+				conversation_history: [],
+				latest_answer: topic.text,
+			});
+
+			const turnTokens = extractTurnTokenUsage(res.usage);
+			const nextInputTokens = sessionSnapshot.inputTokens + turnTokens.input_tokens;
+			const nextOutputTokens = sessionSnapshot.outputTokens + turnTokens.output_tokens;
+			const nextTotalTokens = sessionSnapshot.totalTokens + turnTokens.total_tokens;
+			const nextTopicTokenUsage = addTopicTokenUsage(existingConv?.tokenUsage, turnTokens);
+
+			const isTopicDone = res.status === "valid" && res.ready === true;
+			const turn1: StoryInterviewTurnPayload = {
+				serial_no: 1,
+				question_asked: null,
+				user_response: topic.text,
+				ai_question: isTopicDone ? null : (res.follow_up_question ?? null),
+				status: res.status,
+				missing_area: res.missing_area ?? null,
+			};
+
+			const apiHistory =
+				Array.isArray(res.conversation_history) && res.conversation_history.length > 0
+					? res.conversation_history.map((h) => ({ role: h.role, content: h.content }))
+					: [
+							{ role: "user" as const, content: topic.text },
+							...(res.follow_up_question ? [{ role: "assistant" as const, content: res.follow_up_question }] : []),
+						];
+
+			if (isTopicDone) {
+				const updatedSession: StoryInterviewSessionState = {
+					...sessionSnapshot,
+					inputTokens: nextInputTokens,
+					outputTokens: nextOutputTokens,
+					totalTokens: nextTotalTokens,
+					drilldownTopicIndex: topicIdx,
+					conversations: {
+						...sessionSnapshot.conversations,
+						[topic.id]: {
+							topic: topic.text,
+							ready: true,
+							bullet_drafts: res.bullet_drafts || [],
+							turns: [turn1],
+							apiHistory,
+							tokenUsage: nextTopicTokenUsage,
+						},
+					},
+				};
+				persistStoryInterviewSession(updatedSession);
+				if (topicIdx + 1 < selectedTopics.length) {
+					toast.success(`Point ${topicIdx + 1} is complete! Moving to next point.`);
+				}
+				return beginFollowUpForTopic(topicIdx + 1, selectedTopics, updatedSession, targetEntry);
+			}
+
+			// Needs more info or invalid_input
+			const questionText =
+				res.follow_up_question ||
+				res.error_message ||
+				`Tell us more about "${topic.text}" — what did you build and what was the impact?`;
+
+			const keepTurns = res.status === "invalid_input" && !res.follow_up_question ? [] : [turn1];
+			const keepApiHistory = res.status === "invalid_input" && !res.follow_up_question ? [] : apiHistory;
+
+			const updatedSession: StoryInterviewSessionState = {
+				...sessionSnapshot,
+				inputTokens: nextInputTokens,
+				outputTokens: nextOutputTokens,
+				totalTokens: nextTotalTokens,
+				drilldownTopicIndex: topicIdx,
+				currentTopicQuestion: questionText,
+				currentTopicStatus: res.status,
+				currentMissingArea: res.missing_area ?? null,
+				currentErrorMessage: res.error_message ?? null,
+				conversations: {
+					...sessionSnapshot.conversations,
+					[topic.id]: {
+						topic: topic.text,
+						ready: false,
+						bullet_drafts: res.bullet_drafts || [],
+						turns: keepTurns,
+						apiHistory: keepApiHistory,
+						tokenUsage: nextTopicTokenUsage,
+					},
+				},
+			};
+
+			persistStoryInterviewSession(updatedSession);
+			setCurrentTopicQuestion(questionText);
+			setIsLoadingTopicQuestion(false);
+			speakText(questionText);
+		} catch (err: any) {
+			console.warn("Failed to conduct experience story interview turn:", err);
+			setIsLoadingTopicQuestion(false);
+			toast.error(err?.message || "Could not fetch follow-up question from backend API.");
+		}
+	};
+
 	// Skip ONLY the current topic in drilldown mode without resetting or skipping the section
 	const handleSkipTopicDrilldown = async () => {
 		const selected = extractedTopics.filter((t) => t.selected);
 		const targetEntry = outlineEntries.find((e) => e.id === interviewActiveEntryId) || outlineEntries[0];
+		const activeSession = storyInterviewSessionRef.current || storyInterviewSession;
 		setExperienceInputText("");
 
 		const nextIdx = drilldownTopicIndex + 1;
-		if (nextIdx < selected.length) {
-			setDrilldownTopicIndex(nextIdx);
-			setIsLoadingTopicQuestion(true);
-			const nextTopic = selected[nextIdx];
-			const nextQ = await generateFollowUpQuestionForTopic(
-				nextTopic.text,
-				targetEntry.title,
-				targetEntry.organization,
-				targetRole
-			);
-			setCurrentTopicQuestion(nextQ);
-			setIsLoadingTopicQuestion(false);
-			if (nextQ) speakText(nextQ);
-			toast.info(`Skipped point (${nextIdx} of ${selected.length}). Next: ${nextTopic.text}`);
+		if (nextIdx < selected.length && targetEntry && activeSession?.storyId) {
+			toast.info(`Skipped point (${drilldownTopicIndex + 1} of ${selected.length}). Moving to: ${selected[nextIdx].text}`);
+			await beginFollowUpForTopic(nextIdx, selected, activeSession, targetEntry);
+		} else if (activeSession && Object.values(activeSession.conversations).some((c) => c.turns.length > 0) && targetEntry) {
+			await finalizeAndSyncExperienceInterview(activeSession, targetEntry);
 		} else {
+			resetStoryInterviewState();
 			toast.info("All points explored! Returning to overview.");
-			setStoriesViewMode("overview");
 		}
 	};
 
@@ -2003,28 +2682,33 @@ export function GuidedStoryRoute() {
 			return;
 		}
 
+		const targetEntry = outlineEntries.find((e) => e.id === interviewActiveEntryId) || outlineEntries[0];
+		if (!targetEntry) return;
+
+		if (!storyInterviewSession?.storyId) {
+			toast.error("Missing story ID from extracted points. Please re-submit your story first.");
+			return;
+		}
+
+		setExperienceInputText("");
 		setDrilldownTopicIndex(0);
 		setIsLoadingTopicQuestion(true);
 		setStoriesViewMode("topic_drilldown");
 
-		const targetEntry = outlineEntries.find((e) => e.id === interviewActiveEntryId) || outlineEntries[0];
-		const firstTopic = selected[0];
+		const syncedSession: StoryInterviewSessionState = {
+			...storyInterviewSession,
+			interviewType: storyInterviewSession.interviewType || mapCategoryToSectionType(targetEntry.category),
+			extractedTopics,
+			drilldownTopicIndex: 0,
+			startedAt: storyInterviewSession.startedAt || Date.now(),
+		};
+		persistStoryInterviewSession(syncedSession);
 
-		const q = await generateFollowUpQuestionForTopic(
-			firstTopic.text,
-			targetEntry.title,
-			targetEntry.organization,
-			targetRole
-		);
-
-		setCurrentTopicQuestion(q);
-		setIsLoadingTopicQuestion(false);
-		if (q) speakText(q);
+		await beginFollowUpForTopic(0, selected, syncedSession, targetEntry);
 	};
 
-	// Save answer for a specific topic in the drilldown sequence
+	// Submit user response for current topic turn via section interview API; keep asking until status === "valid" && ready === true
 	const handleSaveTopicDrilldownAnswer = async (answerText: string) => {
-		// Stop microphone recording if still running
 		if (isSpeakingAnswer) {
 			setIsSpeakingAnswer(false);
 			voiceAssistant.stop();
@@ -2033,106 +2717,137 @@ export function GuidedStoryRoute() {
 		const trimmed = answerText.trim();
 		if (!trimmed) return;
 
-		setIsSubmittingAnswer(true);
 		const targetEntry = outlineEntries.find((e) => e.id === interviewActiveEntryId) || outlineEntries[0];
 		const selected = extractedTopics.filter((t) => t.selected);
 		const currentTopic = selected[drilldownTopicIndex];
 
-		let bullet = "";
-		try {
-			const activeId = await ensureBackendResumeId();
-			const bullets = await generateBulletsWithDeepSeek(
-				currentTopic ? currentTopic.text : targetEntry.title,
-				targetEntry.organization,
-				trimmed,
-				targetEntry.title,
-				{
-					resumeId: activeId,
-					category: targetEntry.category,
-				}
-			);
-			bullet = bullets[0] || "";
-		} catch (err) {
-			console.warn("Backend bullet generation failed:", err);
-			bullet = "";
-		}
+		if (!targetEntry || !currentTopic) return;
 
-		if (!bullet) {
-			setIsSubmittingAnswer(false);
-			toast.error("Bullet generation API is unavailable for this section. Answer was not generated.");
+		const activeSession = storyInterviewSessionRef.current || storyInterviewSession;
+		if (!activeSession?.storyId) {
+			toast.error("Missing story ID. Please return and re-submit your story.");
 			return;
 		}
 
-		// Add bullet to the outline entry
-		setOutlineEntries((prev) =>
-			prev.map((e) => {
-				if (e.id === targetEntry.id) {
-					const existing = e.points || [];
-					return {
-						...e,
-						points: Array.from(new Set([...existing, bullet])),
-					};
-				}
-				return e;
-			})
-		);
+		setIsSubmittingAnswer(true);
+		setInterviewSyncError(null);
 
-		// Also update live stories preview
-		setStories((prev) => {
-			const title = targetEntry.title;
-			const existingIndex = prev.findIndex(
-				(s) => s.id === `story_${targetEntry.id}` || s.companyOrProject.toLowerCase().includes(title.toLowerCase())
-			);
-			if (existingIndex >= 0) {
-				const existing = prev[existingIndex];
-				const updatedList = [...prev];
-				updatedList[existingIndex] = {
-					...existing,
-					finalBullets: Array.from(new Set([...existing.finalBullets, bullet])),
-				};
-				return updatedList;
-			} else {
-				return [
-					{
-						id: `story_${targetEntry.id}`,
-						companyOrProject: targetEntry.organization ? `${title} at ${targetEntry.organization}` : title,
-						type: targetEntry.category === "projects" ? "project" : "work",
-						role: title,
-						contribution: trimmed,
-						problem: "",
-						approach: "",
-						evidenceResult: "",
-						finalBullets: [bullet],
-						status: "approved",
+		try {
+			const existingConv = activeSession.conversations[currentTopic.id];
+			const prevTurns = existingConv?.turns || [];
+			const sectionType = activeSession.interviewType || mapCategoryToSectionType(targetEntry.category);
+
+			const res = await conductStoryInterviewBySection(sectionType, {
+				story_id: activeSession.storyId,
+				topic: currentTopic.text,
+				title: activeSession.roleTitle,
+				subtitle: activeSession.companyName,
+				technologies:
+					sectionType === "project"
+						? activeSession.companyName || (skillsList.length > 0 ? skillsList.slice(0, 8).join(", ") : undefined)
+						: undefined,
+				conversation_history: existingConv?.apiHistory || [],
+				latest_answer: trimmed,
+			});
+
+			const turnTokens = extractTurnTokenUsage(res.usage);
+			const nextInputTokens = activeSession.inputTokens + turnTokens.input_tokens;
+			const nextOutputTokens = activeSession.outputTokens + turnTokens.output_tokens;
+			const nextTotalTokens = activeSession.totalTokens + turnTokens.total_tokens;
+			const nextTopicTokenUsage = addTopicTokenUsage(existingConv?.tokenUsage, turnTokens);
+
+			const isTopicDone = res.status === "valid" && res.ready === true;
+			const nextTurn: StoryInterviewTurnPayload = {
+				serial_no: prevTurns.length + 1,
+				question_asked: prevTurns.length === 0 ? null : (currentTopicQuestion || null),
+				user_response: trimmed,
+				ai_question: isTopicDone ? null : (res.follow_up_question ?? null),
+				status: res.status,
+				missing_area: res.missing_area ?? null,
+			};
+
+			const updatedApiHistory =
+				Array.isArray(res.conversation_history) && res.conversation_history.length > 0
+					? res.conversation_history.map((h) => ({ role: h.role, content: h.content }))
+					: [
+							...(existingConv?.apiHistory || []),
+							{ role: "user" as const, content: trimmed },
+							...(res.follow_up_question ? [{ role: "assistant" as const, content: res.follow_up_question }] : []),
+						];
+
+			const updatedConv: StoredTopicConversation = {
+				topic: currentTopic.text,
+				ready: isTopicDone,
+				bullet_drafts: res.bullet_drafts || [],
+				turns: [...prevTurns, nextTurn],
+				apiHistory: updatedApiHistory,
+				tokenUsage: nextTopicTokenUsage,
+			};
+
+			if (!isTopicDone) {
+				// Status is "needs_more_info" or "invalid_input": stay on THIS point and ask the next follow-up question
+				const nextQ =
+					res.follow_up_question ||
+					res.error_message ||
+					currentTopicQuestion ||
+					`Could you share more details on "${currentTopic.text}"?`;
+
+				const nextSession: StoryInterviewSessionState = {
+					...activeSession,
+					inputTokens: nextInputTokens,
+					outputTokens: nextOutputTokens,
+					totalTokens: nextTotalTokens,
+					currentTopicQuestion: nextQ,
+					currentTopicStatus: res.status,
+					currentMissingArea: res.missing_area ?? null,
+					currentErrorMessage: res.error_message ?? null,
+					conversations: {
+						...activeSession.conversations,
+						[currentTopic.id]: updatedConv,
 					},
-					...prev,
-				];
+				};
+				persistStoryInterviewSession(nextSession);
+				setCurrentTopicQuestion(nextQ);
+				setExperienceInputText("");
+				setIsSubmittingAnswer(false);
+
+				if (res.status === "invalid_input" && res.error_message) {
+					toast.warning(res.error_message);
+				}
+				if (res.follow_up_question) {
+					speakText(res.follow_up_question);
+				}
+				return;
 			}
-		});
 
-		setExperienceInputText("");
-		setIsSubmittingAnswer(false);
-		toast.success(`Bullet added to ${targetEntry.title}!`);
+			// Status is "valid" and ready === true! Store conversation & move to next extracted point (or sync via 3rd API)
+			const completedSession: StoryInterviewSessionState = {
+				...activeSession,
+				inputTokens: nextInputTokens,
+				outputTokens: nextOutputTokens,
+				totalTokens: nextTotalTokens,
+				currentTopicQuestion: "",
+				currentTopicStatus: "valid",
+				currentMissingArea: null,
+				currentErrorMessage: null,
+				conversations: {
+					...activeSession.conversations,
+					[currentTopic.id]: updatedConv,
+				},
+			};
+			persistStoryInterviewSession(completedSession);
+			setExperienceInputText("");
+			setIsSubmittingAnswer(false);
 
-		// Move to next topic if available
-		const nextIdx = drilldownTopicIndex + 1;
-		if (nextIdx < selected.length) {
-			setDrilldownTopicIndex(nextIdx);
-			setIsLoadingTopicQuestion(true);
-			const nextTopic = selected[nextIdx];
-			const nextQ = await generateFollowUpQuestionForTopic(
-				nextTopic.text,
-				targetEntry.title,
-				targetEntry.organization,
-				targetRole
-			);
-			setCurrentTopicQuestion(nextQ);
-			setIsLoadingTopicQuestion(false);
-			if (nextQ) speakText(nextQ);
-		} else {
-			// All topics explored for this entry
-			toast.success("All points explored! Returning to overview.");
-			setStoriesViewMode("overview");
+			const nextIdx = drilldownTopicIndex + 1;
+			if (nextIdx < selected.length) {
+				toast.success(`Point ${drilldownTopicIndex + 1} complete! Moving to next point.`);
+			}
+			await beginFollowUpForTopic(nextIdx, selected, completedSession, targetEntry);
+		} catch (err: any) {
+			console.warn("Story interview turn failed:", err);
+			setIsSubmittingAnswer(false);
+			toast.error(err?.message || "Failed to send answer to interview API. Please try again.");
 		}
 	};
 
@@ -3430,7 +4145,7 @@ export function GuidedStoryRoute() {
 						type="button"
 						onClick={() => {
 							toast.info("Logged out");
-							navigate({ to: "/dashboard/resumes" as any });
+							logout();
 						}}
 						className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-slate-700/80 bg-slate-900/90 text-slate-400 hover:text-slate-200 text-xs font-medium transition-colors cursor-pointer"
 					>
@@ -3514,15 +4229,36 @@ export function GuidedStoryRoute() {
 						</button>
 					</nav>
 
-					{/* Right: Direction, Save & leave (matching screenshot) */}
-					<div className="flex items-center gap-6 text-xs sm:text-sm font-semibold text-slate-300">
+					{/* Right: Final Review, Direction, Save & leave */}
+					<div className="flex items-center gap-4 sm:gap-5 text-xs sm:text-sm font-semibold text-slate-300">
+						<FinalReviewButton
+							isRunning={isRunningFinalReview}
+							reviewAttempts={reviewAttempts}
+							onClick={handleFinalReviewWithAI}
+							label={isRunningFinalReview ? "Reviewing..." : "Final Review"}
+							className="px-3.5 py-1.5 text-xs"
+							hideLabelOnMobile
+							dataTour="btn-final-review"
+						/>
+
+						{finalReviewResult && !isRunningFinalReview && (
+							<button
+								type="button"
+								onClick={() => setShowFinalReviewDrawer(true)}
+								className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-200 text-xs font-semibold transition-colors cursor-pointer"
+								title="View last Final Review results"
+							>
+								<span>Score: {finalReviewResult.overall_score}/100</span>
+							</button>
+						)}
+
 						<button
 							type="button"
 							onClick={() => setWizardStep("direction")}
 							className="inline-flex items-center gap-2 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
 						>
 							<Compass className="size-4 text-slate-400" />
-							<span>Direction</span>
+							<span className="hidden sm:inline">Direction</span>
 						</button>
 
 						<button
@@ -3534,7 +4270,7 @@ export function GuidedStoryRoute() {
 							className="inline-flex items-center gap-2 text-slate-300 hover:text-white transition-colors cursor-pointer"
 						>
 							<LogOut className="size-4 text-slate-400" />
-							<span>Save & leave</span>
+							<span className="hidden sm:inline">Save & leave</span>
 						</button>
 					</div>
 				</div>
@@ -4577,12 +5313,17 @@ export function GuidedStoryRoute() {
 									);
 								})()
 							) : storiesViewMode === "topic_drilldown" ? (
-								/* ── TOPIC DRILLDOWN MODE: Asking questions for extracted points one by one ── */
+								/* ── TOPIC DRILLDOWN MODE: Asking follow-up questions for extracted points until valid & ready ── */
 								(() => {
 									const activeEntry = outlineEntries.find((e) => e.id === interviewActiveEntryId) || outlineEntries[0];
 									const selected = extractedTopics.filter((t) => t.selected);
 									const currentTopic = selected[drilldownTopicIndex];
 									const totalTopics = selected.length;
+									const activeTopicConv = currentTopic ? storyInterviewSession?.conversations?.[currentTopic.id] : undefined;
+									const priorTurns = activeTopicConv?.turns || [];
+									const missingAreaLabel = storyInterviewSession?.currentMissingArea
+										? storyInterviewSession.currentMissingArea.replace(/_/g, " ")
+										: null;
 
 									return (
 										<div className="space-y-4">
@@ -4601,6 +5342,11 @@ export function GuidedStoryRoute() {
 													<span className="text-emerald-400 font-mono font-bold">
 														Point {drilldownTopicIndex + 1} of {totalTopics}
 													</span>
+													{missingAreaLabel && (
+														<span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono uppercase text-amber-300">
+															Missing: {missingAreaLabel}
+														</span>
+													)}
 												</div>
 
 												<span className="text-[11px] text-slate-500 font-mono">
@@ -4610,7 +5356,7 @@ export function GuidedStoryRoute() {
 
 											<div className="rounded-2xl border-2 border-emerald-500/40 bg-[#091524] p-6 sm:p-7 shadow-2xl space-y-5">
 												{/* Zoe badge & audio controls */}
-												<div className="flex items-center justify-between pb-2 border-b border-slate-800/60">
+												<div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/60">
 													<div className="flex items-center gap-3">
 														<span className="text-xs font-bold px-2.5 py-1 rounded bg-emerald-500/20 text-emerald-300 uppercase border border-emerald-500/30">
 															Zoe
@@ -4650,23 +5396,64 @@ export function GuidedStoryRoute() {
 														</button>
 													</div>
 
-													<div className="flex items-center gap-2">
-														<span className="text-xs text-slate-400 font-medium">Topic:</span>
-														<span className="text-xs font-bold text-white px-2.5 py-0.5 rounded bg-slate-800 border border-slate-700">
+													<div className="flex items-center gap-2 max-w-full">
+														<span className="text-xs text-slate-400 font-medium shrink-0">Topic:</span>
+														<span className="text-xs font-bold text-white px-2.5 py-0.5 rounded bg-slate-800 border border-slate-700 truncate max-w-[320px]">
 															{currentTopic ? currentTopic.text : "Role contribution"}
 														</span>
 													</div>
 												</div>
 
+												{/* Prior conversation turns stored for this topic */}
+												{priorTurns.length > 0 && (
+													<div className="space-y-2 max-h-40 overflow-y-auto rounded-xl border border-slate-800/80 bg-[#060d18] p-3 text-xs">
+														{priorTurns.map((turn) => (
+															<div key={turn.serial_no} className="space-y-1">
+																{turn.question_asked && (
+																	<div className="text-emerald-300/90">
+																		<span className="font-semibold">Zoe:</span> {turn.question_asked}
+																	</div>
+																)}
+																<div className="text-slate-300">
+																	<span className="font-semibold text-slate-400">You:</span> {turn.user_response}
+																</div>
+															</div>
+														))}
+													</div>
+												)}
+
+												{/* Invalid input or Sync retry banner */}
+												{storyInterviewSession?.currentTopicStatus === "invalid_input" && storyInterviewSession.currentErrorMessage && (
+													<div className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-200">
+														{storyInterviewSession.currentErrorMessage}
+													</div>
+												)}
+
+												{interviewSyncError && storyInterviewSession && (
+													<div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-200">
+														<span>Could not sync responses to resume: {interviewSyncError}</span>
+														<button
+															type="button"
+															disabled={isSyncingInterview}
+															onClick={() => finalizeAndSyncExperienceInterview(storyInterviewSession, activeEntry)}
+															className="px-3 py-1 rounded-lg bg-amber-400 text-slate-950 font-bold hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
+														>
+															{isSyncingInterview ? "Syncing..." : "Retry sync"}
+														</button>
+													</div>
+												)}
+
 												{/* Focused Question for this specific extracted point */}
 												<div className="space-y-1.5">
 													<h3 className="text-xl sm:text-2xl font-bold text-white tracking-tight leading-snug">
 														{isLoadingTopicQuestion
-															? "Zoe is crafting a question..."
-															: currentTopicQuestion || (currentTopic ? `Tell us about: ${currentTopic.text}` : "Tell us about this work")}
+															? "Zoe is crafting a follow-up question..."
+															: isSyncingInterview
+																? "Syncing your responses & adding bullets to your resume..."
+																: currentTopicQuestion || (currentTopic ? `Tell us about: ${currentTopic.text}` : "Tell us about this work")}
 													</h3>
 													<p className="text-xs text-slate-400">
-														Focus on your specific role, challenge, tools used, or outcome. Zoe will draft the resume bullet.
+														Focus on your specific contribution, tools used, or measurable outcome. Zoe will continue asking follow-ups until this point is ready.
 													</p>
 												</div>
 
@@ -4727,15 +5514,16 @@ export function GuidedStoryRoute() {
 													<div className="flex items-center justify-between pt-1">
 														<button
 															type="button"
+															disabled={isLoadingTopicQuestion || isSubmittingAnswer || isSyncingInterview}
 															onClick={handleSkipTopicDrilldown}
-															className="text-xs text-slate-400 hover:text-white transition-colors cursor-pointer"
+															className="text-xs text-slate-400 hover:text-white disabled:opacity-40 transition-colors cursor-pointer"
 														>
-															Skip question
+															Skip point
 														</button>
 
 														<button
 															type="button"
-															disabled={isSubmittingAnswer || !experienceInputText.trim()}
+															disabled={isLoadingTopicQuestion || isSubmittingAnswer || isSyncingInterview || !experienceInputText.trim()}
 															onClick={() => {
 																if (isSpeakingAnswer) {
 																	setIsSpeakingAnswer(false);
@@ -4745,7 +5533,13 @@ export function GuidedStoryRoute() {
 															}}
 															className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#ccf873] hover:bg-[#bdf35a] disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-extrabold text-xs sm:text-sm shadow-md shadow-emerald-500/20 transition-all cursor-pointer"
 														>
-															<span>{isSubmittingAnswer ? "Drafting bullet..." : "Send answer"}</span>
+															<span>
+																{isSyncingInterview
+																	? "Syncing & adding bullets..."
+																	: isSubmittingAnswer
+																		? "Reviewing answer..."
+																		: "Send answer"}
+															</span>
 															<ArrowRight className="size-4" />
 														</button>
 													</div>
@@ -5887,6 +6681,63 @@ export function GuidedStoryRoute() {
 								</div>
 							</div>
 
+							{/* AI Final Review Card */}
+							<div className="rounded-2xl border-2 border-indigo-500/40 bg-gradient-to-r from-[#11152c] to-[#1a1333] p-6 space-y-4">
+								<div className="flex items-start justify-between gap-4">
+									<div className="space-y-1">
+										<div className="flex items-center gap-2">
+											<Sparkles className="size-4 text-indigo-400" />
+											<span className="text-xs font-bold uppercase tracking-wider text-indigo-300">
+												AI FINAL REVIEW
+											</span>
+										</div>
+										<h3 className="text-lg font-bold text-white">
+											Run a final AI resume check before exporting
+										</h3>
+										<p className="text-xs text-slate-300 leading-relaxed max-w-xl">
+											Get an ATS score, critical gap alerts, and actionable feedback across your summary, experience bullets, contact details, and formatting.
+										</p>
+									</div>
+									{finalReviewResult && (
+										<span className="shrink-0 text-xs font-mono font-bold px-3 py-1 rounded-full bg-indigo-500/20 text-indigo-200 border border-indigo-400/40">
+											Score: {finalReviewResult.overall_score}/100
+										</span>
+									)}
+								</div>
+
+								<div className="flex flex-wrap items-center gap-3 pt-1">
+									<FinalReviewButton
+										isRunning={isRunningFinalReview}
+										reviewAttempts={reviewAttempts}
+										onClick={handleFinalReviewWithAI}
+										label={
+											isRunningFinalReview
+												? "Running Final Review..."
+												: reviewAttempts >= MAX_FINAL_REVIEW_ATTEMPTS
+													? "Final Review (Limit Reached)"
+													: finalReviewResult
+														? "Re-run Final Review"
+														: "Run Final Review"
+										}
+										className="px-5 py-2.5 text-xs sm:text-sm shadow-md"
+									/>
+
+									<span className="text-[11px] font-mono text-slate-400">
+										{Math.max(0, MAX_FINAL_REVIEW_ATTEMPTS - reviewAttempts)}/{MAX_FINAL_REVIEW_ATTEMPTS} daily attempts left
+									</span>
+
+									{finalReviewResult && (
+										<button
+											type="button"
+											onClick={() => setShowFinalReviewDrawer(true)}
+											className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-200 font-semibold text-xs transition-all cursor-pointer"
+										>
+											<span>View Review Report</span>
+										</button>
+									)}
+								</div>
+							</div>
+
 							{/* Job-Specific Tailoring Banner / Option (Requirement 17) */}
 							<div className="rounded-2xl border-2 border-emerald-500/40 bg-gradient-to-r from-[#091b24] to-[#0d2830] p-6 space-y-4">
 								<div className="flex items-start justify-between">
@@ -6017,7 +6868,9 @@ export function GuidedStoryRoute() {
 																role: p.organization || "",
 																period: p.dates || "",
 																website: { url: "", label: "" },
-																description: p.description ? `<p>${p.description}</p>` : "",
+																description: p.points && p.points.length > 0
+																	? p.points.map((pt) => `<p>• ${pt}</p>`).join("")
+																	: (p.description ? `<p>${p.description}</p>` : ""),
 															})),
 														},
 														education: {
@@ -6034,7 +6887,9 @@ export function GuidedStoryRoute() {
 																location: "",
 																period: e.dates || "",
 																website: { url: "", label: "" },
-																description: e.description ? `<p>${e.description}</p>` : "",
+																description: e.points && e.points.length > 0
+																	? e.points.map((pt) => `<p>• ${pt}</p>`).join("")
+																	: (e.description ? `<p>${e.description}</p>` : ""),
 																currentlyStudyingHere: false,
 															})),
 														},
@@ -6065,7 +6920,9 @@ export function GuidedStoryRoute() {
 																location: "",
 																period: v.dates || "",
 																website: { url: "", label: "" },
-																description: v.description ? `<p>${v.description}</p>` : "",
+																description: v.points && v.points.length > 0
+																	? v.points.map((pt) => `<p>• ${pt}</p>`).join("")
+																	: (v.description ? `<p>${v.description}</p>` : ""),
 															})),
 														},
 													},
@@ -6592,6 +7449,22 @@ export function GuidedStoryRoute() {
 																	onChange={(val) => updateEntryField(edu.id, { dates: val })}
 																/>
 															</div>
+															{edu.points && edu.points.length > 0 && (
+																<ul className="space-y-1 pt-0.5">
+																	{edu.points.map((pt, pIdx) => (
+																		<li key={pIdx} className="text-[11px] text-slate-700 leading-relaxed flex items-start gap-1.5">
+																			<span className={cn("text-xs leading-none shrink-0 mt-0.5", palette.bulletDot)}>•</span>
+																			<InlineEditableText
+																				value={pt}
+																				placeholder="Edit bullet point..."
+																				placeholderClassName="before:text-slate-400"
+																				className="flex-1"
+																				onChange={(val) => updateEntryBullet(edu.id, pIdx, val)}
+																			/>
+																		</li>
+																	))}
+																</ul>
+															)}
 														</div>
 													))}
 												</div>
@@ -6721,6 +7594,12 @@ export function GuidedStoryRoute() {
 											palette.borderTop
 										)}
 									>
+										{isRunningFinalReview && (
+											<>
+												<div className={cn(previewStyles.scanner, "print:hidden")} />
+												<div className="pointer-events-none absolute inset-0 z-40 bg-blue-500/[0.04] print:hidden" />
+											</>
+										)}
 										{/* Next button circular floating pill (as seen in screenshot right edge) */}
 										<button
 											type="button"
@@ -7745,6 +8624,29 @@ export function GuidedStoryRoute() {
 							</div>
 						</div>
 					</div>
+				)}
+
+				{finalReviewResult && (
+					<ReviewDrawer
+						result={finalReviewResult}
+						open={showFinalReviewDrawer}
+						onOpenChange={setShowFinalReviewDrawer}
+						onNavigateSection={(sectionId) => {
+							if (sectionId === "basics") {
+								setActiveTab("details");
+								setDetailsSubTab("contact");
+							} else if (sectionId === "skills") {
+								setActiveTab("details");
+								setDetailsSubTab("skills");
+							} else if (sectionId === "summary") {
+								setActiveTab("details");
+								setDetailsSubTab("summary");
+							} else {
+								setActiveTab("stories");
+								setStoriesViewMode("overview");
+							}
+						}}
+					/>
 				)}
 			</div>
 		</div>

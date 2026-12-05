@@ -124,6 +124,7 @@ function MatchToJobRouteComponent() {
 		if (selectedResumeId === "file_upload" && !uploadingFile) return;
 
 		setMatchError(null);
+		setJdMatchId(null);
 		setStep("loading");
 
 		try {
@@ -135,6 +136,9 @@ function MatchToJobRouteComponent() {
 
 			if (res?.success && res?.jdMatch) {
 				setMatchResult(res.jdMatch);
+				if (res.jd_match_id) {
+					setJdMatchId(res.jd_match_id);
+				}
 				setStep("report");
 			} else {
 				setMatchError("Unable to complete job description match from the backend service.");
