@@ -176,12 +176,37 @@ function mapCategoryToSectionType(category?: OutlineCategory): StorySectionType 
 	return "experience";
 }
 
+interface TopicTokenUsage {
+	input_tokens: number;
+	output_tokens: number;
+	total_tokens: number;
+}
+
+function extractTurnTokenUsage(
+	usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number } | null
+): TopicTokenUsage {
+	const input_tokens = Number(usage?.input_tokens || 0);
+	const output_tokens = Number(usage?.output_tokens || 0);
+	const rawTotal = Number(usage?.total_tokens || 0);
+	const total_tokens = rawTotal > 0 ? rawTotal : input_tokens + output_tokens;
+	return { input_tokens, output_tokens, total_tokens };
+}
+
+function addTopicTokenUsage(prev: TopicTokenUsage | undefined, turn: TopicTokenUsage): TopicTokenUsage {
+	return {
+		input_tokens: (prev?.input_tokens || 0) + turn.input_tokens,
+		output_tokens: (prev?.output_tokens || 0) + turn.output_tokens,
+		total_tokens: (prev?.total_tokens || 0) + turn.total_tokens,
+	};
+}
+
 interface StoredTopicConversation {
 	topic: string;
 	ready: boolean;
 	bullet_drafts: string[];
 	turns: StoryInterviewTurnPayload[];
 	apiHistory: Array<{ role: "user" | "assistant"; content: string }>;
+	tokenUsage?: TopicTokenUsage;
 }
 
 interface StoryInterviewSessionState {
@@ -719,9 +744,25 @@ export function GuidedStoryRoute() {
 		} catch { }
 		return null;
 	});
+	const storyInterviewSessionRef = useRef<StoryInterviewSessionState | null>(storyInterviewSession);
+	const [interviewTokenUsage, setInterviewTokenUsage] = useState<{
+		inputTokens: number;
+		outputTokens: number;
+		totalTokens: number;
+	}>(() => ({
+		inputTokens: storyInterviewSession?.inputTokens || 0,
+		outputTokens: storyInterviewSession?.outputTokens || 0,
+		totalTokens: storyInterviewSession?.totalTokens || 0,
+	}));
 
 	const persistStoryInterviewSession = (nextSession: StoryInterviewSessionState | null) => {
+		storyInterviewSessionRef.current = nextSession;
 		setStoryInterviewSession(nextSession);
+		setInterviewTokenUsage({
+			inputTokens: nextSession?.inputTokens || 0,
+			outputTokens: nextSession?.outputTokens || 0,
+			totalTokens: nextSession?.totalTokens || 0,
+		});
 		if (typeof window !== "undefined") {
 			try {
 				if (nextSession) {
@@ -733,6 +774,18 @@ export function GuidedStoryRoute() {
 				console.warn("Failed to persist story interview session:", err);
 			}
 		}
+	};
+
+	const resetStoryInterviewState = () => {
+		persistStoryInterviewSession(null);
+		setInterviewTokenUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
+		setExtractedTopics([]);
+		setDrilldownTopicIndex(0);
+		setCurrentTopicQuestion("");
+		setExperienceInputText("");
+		setInterviewSyncError(null);
+		setInterviewActiveEntryId(null);
+		setStoriesViewMode("overview");
 	};
 
 	// Hydrate topic checklist & drilldown state if an unfinished interview session was restored from localStorage
@@ -2369,11 +2422,26 @@ export function GuidedStoryRoute() {
 		}
 
 		if (orderedConvs.length === 0) {
-			persistStoryInterviewSession(null);
-			setStoriesViewMode("overview");
+			resetStoryInterviewState();
 			toast.info("All points explored! Returning to overview.");
 			return;
 		}
+
+		// Compute combined token usage across all extracted point conversations + session counters
+		const allConvs = Object.values(sessionSnapshot.conversations || {});
+		const sumByTopics = allConvs.reduce(
+			(acc, conv) => ({
+				input: acc.input + (conv.tokenUsage?.input_tokens || 0),
+				output: acc.output + (conv.tokenUsage?.output_tokens || 0),
+				total: acc.total + (conv.tokenUsage?.total_tokens || 0),
+			}),
+			{ input: 0, output: 0, total: 0 }
+		);
+		const combinedInputTokens = Math.max(sessionSnapshot.inputTokens || 0, sumByTopics.input);
+		const combinedOutputTokens = Math.max(sessionSnapshot.outputTokens || 0, sumByTopics.output);
+		const rawCombinedTotal = Math.max(sessionSnapshot.totalTokens || 0, sumByTopics.total);
+		const combinedTotalTokens =
+			rawCombinedTotal > 0 ? rawCombinedTotal : combinedInputTokens + combinedOutputTokens;
 
 		const conversationsPayload: StoryInterviewConversationPayload[] = orderedConvs.map((c) => ({
 			topic: c.topic,
@@ -2403,9 +2471,9 @@ export function GuidedStoryRoute() {
 				role_title: sessionSnapshot.roleTitle || undefined,
 				company_name: sessionSnapshot.companyName || undefined,
 				interview_duration: durationSeconds,
-				input_tokens: sessionSnapshot.inputTokens,
-				output_tokens: sessionSnapshot.outputTokens,
-				total_tokens: sessionSnapshot.totalTokens,
+				input_tokens: combinedInputTokens,
+				output_tokens: combinedOutputTokens,
+				total_tokens: combinedTotalTokens,
 				conversations: conversationsPayload,
 				...(allDraftedBullets.length > 0 ? { bullet_drafts: allDraftedBullets } : {}),
 			});
@@ -2416,9 +2484,8 @@ export function GuidedStoryRoute() {
 				lastUserTurn?.user_response || targetEntry.description || ""
 			);
 
-			persistStoryInterviewSession(null);
-			setCurrentTopicQuestion("");
-			setStoriesViewMode("overview");
+			// Reset all interview & token React states + localStorage back to 0 for next story
+			resetStoryInterviewState();
 			toast.success(
 				allDraftedBullets.length > 0
 					? `Added ${allDraftedBullets.length} refined bullet(s) to ${targetEntry.title}!`
@@ -2495,9 +2562,11 @@ export function GuidedStoryRoute() {
 				latest_answer: topic.text,
 			});
 
-			const nextInputTokens = sessionSnapshot.inputTokens + (res.usage?.input_tokens || 0);
-			const nextOutputTokens = sessionSnapshot.outputTokens + (res.usage?.output_tokens || 0);
-			const nextTotalTokens = sessionSnapshot.totalTokens + (res.usage?.total_tokens || 0);
+			const turnTokens = extractTurnTokenUsage(res.usage);
+			const nextInputTokens = sessionSnapshot.inputTokens + turnTokens.input_tokens;
+			const nextOutputTokens = sessionSnapshot.outputTokens + turnTokens.output_tokens;
+			const nextTotalTokens = sessionSnapshot.totalTokens + turnTokens.total_tokens;
+			const nextTopicTokenUsage = addTopicTokenUsage(existingConv?.tokenUsage, turnTokens);
 
 			const isTopicDone = res.status === "valid" && res.ready === true;
 			const turn1: StoryInterviewTurnPayload = {
@@ -2532,6 +2601,7 @@ export function GuidedStoryRoute() {
 							bullet_drafts: res.bullet_drafts || [],
 							turns: [turn1],
 							apiHistory,
+							tokenUsage: nextTopicTokenUsage,
 						},
 					},
 				};
@@ -2569,6 +2639,7 @@ export function GuidedStoryRoute() {
 						bullet_drafts: res.bullet_drafts || [],
 						turns: keepTurns,
 						apiHistory: keepApiHistory,
+						tokenUsage: nextTopicTokenUsage,
 					},
 				},
 			};
@@ -2588,17 +2659,18 @@ export function GuidedStoryRoute() {
 	const handleSkipTopicDrilldown = async () => {
 		const selected = extractedTopics.filter((t) => t.selected);
 		const targetEntry = outlineEntries.find((e) => e.id === interviewActiveEntryId) || outlineEntries[0];
+		const activeSession = storyInterviewSessionRef.current || storyInterviewSession;
 		setExperienceInputText("");
 
 		const nextIdx = drilldownTopicIndex + 1;
-		if (nextIdx < selected.length && targetEntry && storyInterviewSession?.storyId) {
+		if (nextIdx < selected.length && targetEntry && activeSession?.storyId) {
 			toast.info(`Skipped point (${drilldownTopicIndex + 1} of ${selected.length}). Moving to: ${selected[nextIdx].text}`);
-			await beginFollowUpForTopic(nextIdx, selected, storyInterviewSession, targetEntry);
-		} else if (storyInterviewSession && Object.values(storyInterviewSession.conversations).some((c) => c.turns.length > 0) && targetEntry) {
-			await finalizeAndSyncExperienceInterview(storyInterviewSession, targetEntry);
+			await beginFollowUpForTopic(nextIdx, selected, activeSession, targetEntry);
+		} else if (activeSession && Object.values(activeSession.conversations).some((c) => c.turns.length > 0) && targetEntry) {
+			await finalizeAndSyncExperienceInterview(activeSession, targetEntry);
 		} else {
+			resetStoryInterviewState();
 			toast.info("All points explored! Returning to overview.");
-			setStoriesViewMode("overview");
 		}
 	};
 
@@ -2651,7 +2723,8 @@ export function GuidedStoryRoute() {
 
 		if (!targetEntry || !currentTopic) return;
 
-		if (!storyInterviewSession?.storyId) {
+		const activeSession = storyInterviewSessionRef.current || storyInterviewSession;
+		if (!activeSession?.storyId) {
 			toast.error("Missing story ID. Please return and re-submit your story.");
 			return;
 		}
@@ -2660,26 +2733,28 @@ export function GuidedStoryRoute() {
 		setInterviewSyncError(null);
 
 		try {
-			const existingConv = storyInterviewSession.conversations[currentTopic.id];
+			const existingConv = activeSession.conversations[currentTopic.id];
 			const prevTurns = existingConv?.turns || [];
-			const sectionType = storyInterviewSession.interviewType || mapCategoryToSectionType(targetEntry.category);
+			const sectionType = activeSession.interviewType || mapCategoryToSectionType(targetEntry.category);
 
 			const res = await conductStoryInterviewBySection(sectionType, {
-				story_id: storyInterviewSession.storyId,
+				story_id: activeSession.storyId,
 				topic: currentTopic.text,
-				title: storyInterviewSession.roleTitle,
-				subtitle: storyInterviewSession.companyName,
+				title: activeSession.roleTitle,
+				subtitle: activeSession.companyName,
 				technologies:
 					sectionType === "project"
-						? storyInterviewSession.companyName || (skillsList.length > 0 ? skillsList.slice(0, 8).join(", ") : undefined)
+						? activeSession.companyName || (skillsList.length > 0 ? skillsList.slice(0, 8).join(", ") : undefined)
 						: undefined,
 				conversation_history: existingConv?.apiHistory || [],
 				latest_answer: trimmed,
 			});
 
-			const nextInputTokens = storyInterviewSession.inputTokens + (res.usage?.input_tokens || 0);
-			const nextOutputTokens = storyInterviewSession.outputTokens + (res.usage?.output_tokens || 0);
-			const nextTotalTokens = storyInterviewSession.totalTokens + (res.usage?.total_tokens || 0);
+			const turnTokens = extractTurnTokenUsage(res.usage);
+			const nextInputTokens = activeSession.inputTokens + turnTokens.input_tokens;
+			const nextOutputTokens = activeSession.outputTokens + turnTokens.output_tokens;
+			const nextTotalTokens = activeSession.totalTokens + turnTokens.total_tokens;
+			const nextTopicTokenUsage = addTopicTokenUsage(existingConv?.tokenUsage, turnTokens);
 
 			const isTopicDone = res.status === "valid" && res.ready === true;
 			const nextTurn: StoryInterviewTurnPayload = {
@@ -2706,6 +2781,7 @@ export function GuidedStoryRoute() {
 				bullet_drafts: res.bullet_drafts || [],
 				turns: [...prevTurns, nextTurn],
 				apiHistory: updatedApiHistory,
+				tokenUsage: nextTopicTokenUsage,
 			};
 
 			if (!isTopicDone) {
@@ -2717,7 +2793,7 @@ export function GuidedStoryRoute() {
 					`Could you share more details on "${currentTopic.text}"?`;
 
 				const nextSession: StoryInterviewSessionState = {
-					...storyInterviewSession,
+					...activeSession,
 					inputTokens: nextInputTokens,
 					outputTokens: nextOutputTokens,
 					totalTokens: nextTotalTokens,
@@ -2726,7 +2802,7 @@ export function GuidedStoryRoute() {
 					currentMissingArea: res.missing_area ?? null,
 					currentErrorMessage: res.error_message ?? null,
 					conversations: {
-						...storyInterviewSession.conversations,
+						...activeSession.conversations,
 						[currentTopic.id]: updatedConv,
 					},
 				};
@@ -2746,7 +2822,7 @@ export function GuidedStoryRoute() {
 
 			// Status is "valid" and ready === true! Store conversation & move to next extracted point (or sync via 3rd API)
 			const completedSession: StoryInterviewSessionState = {
-				...storyInterviewSession,
+				...activeSession,
 				inputTokens: nextInputTokens,
 				outputTokens: nextOutputTokens,
 				totalTokens: nextTotalTokens,
@@ -2755,7 +2831,7 @@ export function GuidedStoryRoute() {
 				currentMissingArea: null,
 				currentErrorMessage: null,
 				conversations: {
-					...storyInterviewSession.conversations,
+					...activeSession.conversations,
 					[currentTopic.id]: updatedConv,
 				},
 			};
