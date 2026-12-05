@@ -378,9 +378,11 @@ function DashboardHeader({ isFullWidth }: { isFullWidth?: boolean }) {
 						to="/dashboard/resumes"
 						className="flex shrink-0 items-center gap-2.5 transition-opacity hover:opacity-90"
 					>
-						<div className="size-8 rounded-full bg-emerald-500 text-slate-950 font-black flex items-center justify-center text-base shadow-sm shadow-emerald-500/20">
-							Z
-						</div>
+						<img
+							src="/zoe-icon.png"
+							alt="Resume Buddy"
+							className="size-8 rounded-full object-cover bg-slate-100 p-[2px] shadow-sm shadow-emerald-500/20"
+						/>
 						<span
 							className="font-bold text-base sm:text-lg text-white"
 							style={{ fontFamily: "'Plus Jakarta Sans', sans-serif" }}
@@ -388,11 +390,6 @@ function DashboardHeader({ isFullWidth }: { isFullWidth?: boolean }) {
 							Resume Buddy
 						</span>
 					</Link>
-
-					<span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-300 border border-amber-500/20 shrink-0">
-						<span className="size-1.5 rounded-full bg-amber-400 animate-pulse" />
-						Prototype v1 · simulated AI
-					</span>
 
 					{/* YOUR RESUME WORKSPACE Header Tabs (when on builder/guided-story routes) */}
 					{/* {isFullWidth && (

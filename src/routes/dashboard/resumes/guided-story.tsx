@@ -2582,9 +2582,9 @@ export function GuidedStoryRoute() {
 				Array.isArray(res.conversation_history) && res.conversation_history.length > 0
 					? res.conversation_history.map((h) => ({ role: h.role, content: h.content }))
 					: [
-							{ role: "user" as const, content: topic.text },
-							...(res.follow_up_question ? [{ role: "assistant" as const, content: res.follow_up_question }] : []),
-						];
+						{ role: "user" as const, content: topic.text },
+						...(res.follow_up_question ? [{ role: "assistant" as const, content: res.follow_up_question }] : []),
+					];
 
 			if (isTopicDone) {
 				const updatedSession: StoryInterviewSessionState = {
@@ -2770,10 +2770,10 @@ export function GuidedStoryRoute() {
 				Array.isArray(res.conversation_history) && res.conversation_history.length > 0
 					? res.conversation_history.map((h) => ({ role: h.role, content: h.content }))
 					: [
-							...(existingConv?.apiHistory || []),
-							{ role: "user" as const, content: trimmed },
-							...(res.follow_up_question ? [{ role: "assistant" as const, content: res.follow_up_question }] : []),
-						];
+						...(existingConv?.apiHistory || []),
+						{ role: "user" as const, content: trimmed },
+						...(res.follow_up_question ? [{ role: "assistant" as const, content: res.follow_up_question }] : []),
+					];
 
 			const updatedConv: StoredTopicConversation = {
 				topic: currentTopic.text,
@@ -4080,7 +4080,7 @@ export function GuidedStoryRoute() {
 		<div className="flex flex-col min-h-screen w-full flex-1 text-slate-100 font-sans bg-[#060b11]">
 			{/* Brand Header matching media_1795108245275_5bc0accd.png */}
 			<div className="w-full border-b border-slate-800/90 bg-[#040810] px-6 sm:px-8 py-3 flex items-center justify-between gap-4">
-				{/* Left: Zoe Green circle icon + Resume Buddy + Prototype v1 - simulated AI badge (Clickable to go to dashboard) */}
+				{/* Left: Resume Buddy logo + brand name (Clickable to go to dashboard) */}
 				<div className="flex items-center gap-3">
 					<button
 						type="button"
@@ -4088,17 +4088,15 @@ export function GuidedStoryRoute() {
 						className="flex items-center gap-2.5 hover:opacity-90 active:scale-98 transition-all cursor-pointer group"
 						title="Go to dashboard"
 					>
-						<div className="size-8 rounded-full bg-[#00d084] flex items-center justify-center text-slate-950 font-black text-sm tracking-tighter shadow-sm group-hover:ring-2 group-hover:ring-emerald-400/50 transition-all">
-							Z
-						</div>
+						<img
+							src="/zoe-icon.png"
+							alt="Resume Buddy"
+							className="size-8 rounded-full object-cover bg-slate-100 p-[2px] shadow-sm group-hover:ring-2 group-hover:ring-emerald-400/50 transition-all"
+						/>
 						<span className="font-extrabold text-white text-base sm:text-lg tracking-tight group-hover:text-emerald-300 transition-colors">
 							Resume Buddy
 						</span>
 					</button>
-					<span className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#201805] border border-[#f59e0b]/40 text-[#f59e0b] text-[11px] font-semibold">
-						<span className="size-1.5 rounded-full bg-[#f59e0b]" />
-						<span>Prototype v1 - simulated AI</span>
-					</span>
 				</div>
 
 				{/* Right: Mute toggle + User pill + Logout button */}
