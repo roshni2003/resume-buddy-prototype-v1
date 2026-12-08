@@ -63,7 +63,11 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 			// ignore
 		}
 
-		throw new Error(errorBody.message || `Request failed with status ${response.status}`);
+		const err = new Error(errorBody.message || `Request failed with status ${response.status}`) as Error & {
+			status?: number;
+		};
+		err.status = response.status;
+		throw err;
 	}
 
 	if (response.status === 204) {
@@ -414,6 +418,11 @@ export interface SyncStoryInterviewResponse {
 		total_tokens: number;
 		dollar_used: number;
 	};
+}
+
+export interface AutoResumeSummaryResponse {
+	profile_type: "fresher" | "experienced";
+	summary: string;
 }
 
 function openApiAiPath(endpoint: string): string {
@@ -768,7 +777,10 @@ export const api = {
 	},
 
 	// 3. PUT: /resumes/{id}
-	updateResume: async (id: string, data: Partial<Omit<ResumeSummary, "id" | "createdAt" | "updatedAt">>) => {
+	updateResume: async (
+		id: string,
+		data: Partial<Omit<ResumeSummary, "id" | "createdAt" | "updatedAt">>
+	): Promise<{ updated: boolean; notFound?: boolean }> => {
 		const isRemoteId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 		const existing = localResumeStore.getById(id);
 		if (existing) {
@@ -780,15 +792,18 @@ export const api = {
 			});
 		}
 		if (!VITE_AI_BASE_URL_DEV || !isRemoteId || id === "active-story-draft" || (isStandaloneMode() && !getAuthToken())) {
-			return;
+			return { updated: false };
 		}
 		try {
 			await request<void>(`/resumes/${id}`, {
 				method: "PUT",
 				body: JSON.stringify(data),
 			});
-		} catch (error) {
+			return { updated: true };
+		} catch (error: any) {
+			const isNotFound = error?.status === 404 || /\b404\b|not found/i.test(String(error?.message || ""));
 			console.warn(`Falling back to local resume store for updateResume(${id})`, error);
+			return { updated: false, notFound: isNotFound };
 		}
 	},
 
@@ -1050,6 +1065,16 @@ export const api = {
 		return request<SyncStoryInterviewResponse>(path, {
 			method: "POST",
 			body: JSON.stringify(payload),
+		});
+	},
+
+	// 12g. POST: /api/openapi/ai/auto-summary
+	generateAutoResumeSummary: (resume_id: string) => {
+		const path = openApiAiPath("/auto-summary");
+
+		return request<AutoResumeSummaryResponse>(path, {
+			method: "POST",
+			body: JSON.stringify({ resume_id }),
 		});
 	},
 
