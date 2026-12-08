@@ -667,16 +667,17 @@ function SummaryInlineForm() {
 
 		try {
 			const resume = useResumeStore.getState().resume;
-			const response = await api.generateAIContent({
-				resume_id: resume.id,
-				type: "summary",
-				value: stripHtml(`Name: ${resume.data.basics.name}, Headline: ${resume.data.basics.headline}`),
-			});
+			await api.updateResume(resume.id, { data: resume.data }).catch(() => {});
+			const response = await api.generateAutoResumeSummary(resume.id);
 
-			const aiDescription = Object.values(response)[0];
-			form.setValue("content", aiDescription as string);
-			onSubmit({ content: aiDescription as string });
-			toast.success("AI summary generated!", { id: toastId });
+			const aiDescription = response?.summary || "";
+			if (!aiDescription.trim()) throw new Error("No summary returned");
+			form.setValue("content", aiDescription);
+			onSubmit({ content: aiDescription });
+			toast.success("AI summary generated!", {
+				id: toastId,
+				description: response?.profile_type ? `Profile detected: ${response.profile_type}` : undefined,
+			});
 		} catch (err) {
 			toast.error("AI generation failed.", { id: toastId });
 		} finally {

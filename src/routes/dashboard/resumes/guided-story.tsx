@@ -445,8 +445,11 @@ export function GuidedStoryRoute() {
 						}))
 					);
 				}
-			} catch (err) {
+			} catch (err: any) {
 				console.warn("Failed to load specific resume by ID:", err);
+				if (err?.status === 404 || /\b404\b|not found/i.test(String(err?.message || ""))) {
+					setCreatedResumeId(null);
+				}
 			} finally {
 				setTimeout(() => {
 					isHydratingRef.current = false;
@@ -718,6 +721,9 @@ export function GuidedStoryRoute() {
 	const [professionalSummary, setProfessionalSummary] = useState("");
 	const [isEditingSummary, setIsEditingSummary] = useState(false);
 	const [hasUserEditedSummary, setHasUserEditedSummary] = useState(false);
+	const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
+	const [summaryProfileType, setSummaryProfileType] = useState<"fresher" | "experienced" | null>(null);
+	const autoSummaryAttemptedKeyRef = useRef<string | null>(null);
 
 	// Stories view mode: "overview" | "interview" (active question-answer) | "checklist" ("Here's what I heard") | "topic_drilldown" (asking about each topic one by one)
 	const [storiesViewMode, setStoriesViewMode] = useState<"overview" | "interview" | "checklist" | "topic_drilldown">("overview");
@@ -1169,14 +1175,8 @@ export function GuidedStoryRoute() {
 
 	const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-	const ensureBackendResumeId = async (): Promise<string | null> => {
-		const candidate = createdResumeId || search?.resumeId;
-		if (candidate && UUID_REGEX.test(candidate)) {
-			return candidate;
-		}
-
+	const createRemoteDraftResume = async (resumePayload: ResumeData): Promise<string | null> => {
 		const resumeName = targetRole ? `${targetRole} Resume` : fullName ? `${fullName}'s Resume` : "My Resume";
-		const resumePayload = buildResumeDataFromState();
 		const created = await api.createRemoteResume({
 			name: resumeName,
 			slug: `${slugify(resumeName)}-${Date.now().toString(36)}`,
@@ -1206,84 +1206,126 @@ export function GuidedStoryRoute() {
 					})
 				);
 			} catch { }
+			if (search?.resumeId && search.resumeId !== created.id) {
+				void navigate({
+					to: "/dashboard/resumes/guided-story" as any,
+					search: { step: "plan", resumeId: created.id } as any,
+					replace: true,
+				});
+			}
 			return created.id;
 		}
 		return null;
 	};
 
-	const handleGenerateSummaryWithAI = async () => {
-		const toastId = toast.loading("Zoe is generating summary...");
+	const ensureBackendResumeId = async (resumePayloadOverride?: ResumeData): Promise<string | null> => {
+		const candidate = createdResumeId || search?.resumeId;
+		if (candidate && UUID_REGEX.test(candidate)) {
+			return candidate;
+		}
+		return createRemoteDraftResume(resumePayloadOverride || buildResumeDataFromState());
+	};
+
+	const syncResumeAndResolveId = async (resumePayload: ResumeData): Promise<string | null> => {
+		const activeId = await ensureBackendResumeId(resumePayload);
+		if (!activeId) return null;
+
+		const updateRes = await api.updateResume(activeId, { data: resumePayload });
+		if (updateRes?.notFound) {
+			// Resume ID does not belong to current user or no longer exists in DB — recreate and return the new ID
+			return createRemoteDraftResume(resumePayload);
+		}
+		return activeId;
+	};
+
+	const handleGenerateSummaryWithAI = async (options?: {
+		entriesOverride?: OutlineEntry[];
+		silent?: boolean;
+	}) => {
+		if (isGeneratingSummary) return;
+		setIsGeneratingSummary(true);
+		const silent = Boolean(options?.silent);
+		const toastId = silent ? undefined : toast.loading("Zoe is generating summary...");
+
 		try {
-			const activeId = await ensureBackendResumeId();
+			// Sync latest resume content so /api/openapi/ai/auto-summary reads up-to-date data from DB
+			const resumePayload = buildResumeDataFromState(options?.entriesOverride || outlineEntries);
+			const activeId = await syncResumeAndResolveId(resumePayload);
 			if (!activeId) {
-				toast.error("Could not obtain a valid resume ID from backend.", { id: toastId });
-				return;
-			}
-
-			// Sync latest resume content before requesting summary generation
-			const resumePayload = buildResumeDataFromState();
-			try {
-				await api.updateResume(activeId, { data: resumePayload });
-			} catch {
-				// Non-fatal; value payload also carries context
-			}
-
-			const topRoles = outlineEntries
-				.filter((e) => e.category === "work")
-				.slice(0, 2)
-				.map((e) => `${e.title}${e.organization ? ` at ${e.organization}` : ""}`)
-				.join(", ");
-			const topSkills = skillsList.slice(0, 5).join(", ");
-			const conciseContext = [
-				targetRole ? `Role: ${targetRole}` : "",
-				topRoles ? `Experience: ${topRoles}` : "",
-				topSkills ? `Skills: ${topSkills}` : "",
-			]
-				.filter(Boolean)
-				.join(". ") || `Name: ${fullName || "Candidate"}`;
-
-			const summaryInputValue =
-				hasUserEditedSummary && professionalSummary.trim()
-					? professionalSummary.trim()
-					: conciseContext;
-
-			const response = await api.generateAIContent({
-				resume_id: activeId,
-				type: "summary",
-				value: summaryInputValue,
-			});
-
-			const extractText = (val: unknown): string => {
-				if (typeof val === "string") return val;
-				if (val && typeof val === "object") {
-					const obj = val as Record<string, unknown>;
-					for (const key of ["summary", "content", "text", "result", "message"]) {
-						if (typeof obj[key] === "string" && (obj[key] as string).trim()) {
-							return obj[key] as string;
-						}
-					}
-					for (const v of Object.values(obj)) {
-						const nested = extractText(v);
-						if (nested.trim()) return nested;
-					}
+				if (!silent) {
+					toast.error("Could not obtain a valid resume ID from backend.", { id: toastId });
 				}
-				return "";
-			};
-
-			const raw = extractText(response);
-			const cleanSummary = raw.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
-			if (!cleanSummary) {
-				toast.error("Backend AI did not return a summary.", { id: toastId });
 				return;
 			}
+
+			const response = await api.generateAutoResumeSummary(activeId);
+			const cleanSummary = String(response?.summary || "")
+				.replace(/<[^>]*>/g, " ")
+				.replace(/\s+/g, " ")
+				.trim();
+
+			if (!cleanSummary) {
+				if (!silent) {
+					toast.error("Backend AI did not return a summary.", { id: toastId });
+				}
+				return;
+			}
+
 			setProfessionalSummary(cleanSummary);
 			setHasUserEditedSummary(false);
-			toast.success("Summary generated from backend AI!", { id: toastId });
+			if (response?.profile_type === "fresher" || response?.profile_type === "experienced") {
+				setSummaryProfileType(response.profile_type);
+			}
+
+			if (!silent) {
+				toast.success("Summary generated from backend AI!", {
+					id: toastId,
+					description: response?.profile_type
+						? `Profile detected: ${response.profile_type}`
+						: undefined,
+				});
+			} else {
+				toast.success("Zoe automatically generated your resume summary!");
+			}
 		} catch (err: any) {
-			console.warn("Backend summary generation failed:", err);
-			toast.error(err?.message || "Failed to generate summary from backend AI.", { id: toastId });
+			console.warn("Backend auto-summary generation failed:", err);
+			if (!silent) {
+				toast.error(err?.message || "Failed to generate summary from backend AI.", { id: toastId });
+			}
+		} finally {
+			setIsGeneratingSummary(false);
 		}
 	};
+
+	// Automatically generate summary when user opens Summary or Review & Export while summary is empty
+	useEffect(() => {
+		if (isHydratingRef.current || isGeneratingSummary) return;
+		if (professionalSummary.trim() || hasUserEditedSummary) return;
+
+		const isViewingSummaryOrExport =
+			(activeTab === "details" && detailsSubTab === "summary") || activeTab === "export";
+		if (!isViewingSummaryOrExport) return;
+
+		const hasResumeContext =
+			outlineEntries.length > 0 || Boolean(targetRole.trim()) || skillsList.length > 0;
+		if (!hasResumeContext) return;
+
+		const contextKey = `${createdResumeId || "draft"}:${activeTab}:${detailsSubTab}:${outlineEntries.length}:${targetRole}:${skillsList.length}`;
+		if (autoSummaryAttemptedKeyRef.current === contextKey) return;
+		autoSummaryAttemptedKeyRef.current = contextKey;
+
+		void handleGenerateSummaryWithAI({ silent: true });
+	}, [
+		activeTab,
+		detailsSubTab,
+		professionalSummary,
+		hasUserEditedSummary,
+		isGeneratingSummary,
+		outlineEntries.length,
+		targetRole,
+		skillsList.length,
+		createdResumeId,
+	]);
 
 	const handleFinalReviewWithAI = async () => {
 		if (isRunningFinalReview) return;
@@ -1310,7 +1352,8 @@ export function GuidedStoryRoute() {
 		});
 
 		try {
-			const activeId = await ensureBackendResumeId();
+			const resumePayload = buildResumeDataFromState();
+			const activeId = await syncResumeAndResolveId(resumePayload);
 			if (!activeId) {
 				toast.error("Could not obtain a valid resume ID from backend.", { id: toastId });
 				return;
@@ -1321,14 +1364,6 @@ export function GuidedStoryRoute() {
 			saveDailyReviewAttempts(attemptKey, nextAttempts);
 			if (activeId !== attemptKey) {
 				saveDailyReviewAttempts(activeId, nextAttempts);
-			}
-
-			// Sync latest edits to backend DB before FinalReview inspects the resume
-			const resumePayload = buildResumeDataFromState();
-			try {
-				await api.updateResume(activeId, { data: resumePayload });
-			} catch {
-				// Non-fatal; continue to FinalReview
 			}
 
 			const response = await api.generateAIContent({
@@ -1507,7 +1542,7 @@ export function GuidedStoryRoute() {
 						location: "",
 						period: e.dates || "",
 						website: { url: "", label: "" },
-						description: e.description ? `<p>${e.description}</p>` : "",
+						description: toHtml(e),
 						currentlyStudyingHere: false,
 					})),
 				},
@@ -1574,7 +1609,7 @@ export function GuidedStoryRoute() {
 		const resumePayload = buildResumeDataFromState();
 		if (createdResumeId) {
 			try {
-				await api.updateResume(createdResumeId, { data: resumePayload });
+				await syncResumeAndResolveId(resumePayload);
 			} catch (err) {
 				console.warn("Failed to update resume via API:", err);
 			}
@@ -2484,6 +2519,15 @@ export function GuidedStoryRoute() {
 				lastUserTurn?.user_response || targetEntry.description || ""
 			);
 
+			const updatedEntriesForSummary =
+				allDraftedBullets.length > 0
+					? outlineEntries.map((e) =>
+							e.id === targetEntry.id
+								? { ...e, points: Array.from(new Set([...(e.points || []), ...allDraftedBullets])) }
+								: e
+						)
+					: outlineEntries;
+
 			// Reset all interview & token React states + localStorage back to 0 for next story
 			resetStoryInterviewState();
 			toast.success(
@@ -2491,6 +2535,14 @@ export function GuidedStoryRoute() {
 					? `Added ${allDraftedBullets.length} refined bullet(s) to ${targetEntry.title}!`
 					: "Interview synced successfully!"
 			);
+
+			// Automatically regenerate summary after every added story unless user manually edited it
+			if (!hasUserEditedSummary) {
+				void handleGenerateSummaryWithAI({
+					entriesOverride: updatedEntriesForSummary,
+					silent: true,
+				});
+			}
 		} catch (err: any) {
 			const msg = err?.message || "Failed to sync interview responses to backend.";
 			console.warn("Story interview sync failed:", err);
@@ -2886,39 +2938,45 @@ export function GuidedStoryRoute() {
 		}
 
 		// Update outline entry dynamically (cap at at most 3-4 concise, non-repetitive points total per experience)
-		setOutlineEntries((prev) =>
-			prev.map((item) => {
-				if (item.id === entryId) {
-					const existingPoints = item.points || [];
-					const existingAnswers = item.answers || [];
-					// Deduplicate and filter out near-identical variations
-					const combined = [...existingPoints, ...newPoints];
-					const uniquePoints: string[] = [];
-					for (const pt of combined) {
-						const lower = pt.toLowerCase();
-						const isDuplicate = uniquePoints.some((existing) => {
-							const existingLower = existing.toLowerCase();
-							return (
-								existingLower === lower ||
-								(existingLower.includes(lower.slice(0, 30)) && Math.abs(existing.length - pt.length) < 20)
-							);
-						});
-						if (!isDuplicate) {
-							uniquePoints.push(pt);
-						}
+		const updatedOutlineEntries = outlineEntries.map((item) => {
+			if (item.id === entryId) {
+				const existingPoints = item.points || [];
+				const existingAnswers = item.answers || [];
+				// Deduplicate and filter out near-identical variations
+				const combined = [...existingPoints, ...newPoints];
+				const uniquePoints: string[] = [];
+				for (const pt of combined) {
+					const lower = pt.toLowerCase();
+					const isDuplicate = uniquePoints.some((existing) => {
+						const existingLower = existing.toLowerCase();
+						return (
+							existingLower === lower ||
+							(existingLower.includes(lower.slice(0, 30)) && Math.abs(existing.length - pt.length) < 20)
+						);
+					});
+					if (!isDuplicate) {
+						uniquePoints.push(pt);
 					}
-					// Strictly cap at max 3 polished points per experience
-					const cappedPoints = uniquePoints.slice(0, 3);
-					const mergedAnswers = [...existingAnswers, trimmed];
-					return {
-						...item,
-						points: cappedPoints,
-						answers: mergedAnswers,
-					};
 				}
-				return item;
-			})
-		);
+				// Strictly cap at max 3 polished points per experience
+				const cappedPoints = uniquePoints.slice(0, 3);
+				const mergedAnswers = [...existingAnswers, trimmed];
+				return {
+					...item,
+					points: cappedPoints,
+					answers: mergedAnswers,
+				};
+			}
+			return item;
+		});
+		setOutlineEntries(updatedOutlineEntries);
+
+		if (!hasUserEditedSummary) {
+			void handleGenerateSummaryWithAI({
+				entriesOverride: updatedOutlineEntries,
+				silent: true,
+			});
+		}
 
 		// Record in local answer state
 		setExperienceAnswers((prev) => ({
@@ -6493,10 +6551,17 @@ export function GuidedStoryRoute() {
 							{detailsSubTab === "summary" && (
 								<div className="rounded-2xl border border-slate-800/80 bg-[#070e19] p-6 sm:p-7 space-y-6">
 									<div className="space-y-1">
-										<h2 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
-											<Sparkles className="size-4 text-emerald-400" />
-											<span>Professional Summary</span>
-										</h2>
+										<div className="flex items-center justify-between gap-2">
+											<h2 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
+												<Sparkles className="size-4 text-emerald-400" />
+												<span>Professional Summary</span>
+											</h2>
+											{summaryProfileType && (
+												<span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+													{summaryProfileType} profile
+												</span>
+											)}
+										</div>
 										<p className="text-xs text-slate-400">
 											Zoe automatically generates this summary from your verified experiences. Edit it freely anytime.
 										</p>
@@ -6516,11 +6581,16 @@ export function GuidedStoryRoute() {
 										<div className="flex items-center justify-between">
 											<button
 												type="button"
-												onClick={handleGenerateSummaryWithAI}
-												className="inline-flex items-center gap-1.5 text-xs text-emerald-400 hover:text-emerald-300 font-semibold cursor-pointer"
+												disabled={isGeneratingSummary}
+												onClick={() => handleGenerateSummaryWithAI()}
+												className="inline-flex items-center gap-1.5 text-xs text-emerald-400 hover:text-emerald-300 font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
 											>
-												<Sparkles className="size-3.5" />
-												<span>Regenerate with Zoe</span>
+												{isGeneratingSummary ? (
+													<Loader2 className="size-3.5 animate-spin" />
+												) : (
+													<Sparkles className="size-3.5" />
+												)}
+												<span>{isGeneratingSummary ? "Generating summary..." : "Regenerate with Zoe"}</span>
 											</button>
 											<button
 												type="button"
@@ -6583,11 +6653,16 @@ export function GuidedStoryRoute() {
 										</div>
 										<button
 											type="button"
-											onClick={handleGenerateSummaryWithAI}
-											className="inline-flex items-center gap-1.5 text-xs text-emerald-300 hover:text-white font-semibold cursor-pointer"
+											disabled={isGeneratingSummary}
+											onClick={() => handleGenerateSummaryWithAI()}
+											className="inline-flex items-center gap-1.5 text-xs text-emerald-300 hover:text-white font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
 										>
-											<Sparkles className="size-3" />
-											<span>Regenerate Summary</span>
+											{isGeneratingSummary ? (
+												<Loader2 className="size-3 animate-spin" />
+											) : (
+												<Sparkles className="size-3" />
+											)}
+											<span>{isGeneratingSummary ? "Generating..." : "Regenerate Summary"}</span>
 										</button>
 									</div>
 									<p className="text-xs text-slate-200 leading-relaxed italic">
