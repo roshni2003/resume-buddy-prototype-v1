@@ -94,12 +94,15 @@ function AuthGate({ showAuthHelp }: { showAuthHelp?: boolean }) {
 
 	const handleApplyPastedToken = async (e: React.FormEvent) => {
 		e.preventDefault();
-		let raw = pastedTokenInput.trim();
+		let raw = pastedTokenInput.trim().replace(/^Bearer\s+/i, "");
 		if (!raw) return;
 		try {
 			if (raw.includes("token=")) {
-				const parsed = new URL(raw.startsWith("http") ? raw : `https://example.com/?${raw.replace(/^\?/, "")}`);
-				raw = parsed.searchParams.get("token") || raw;
+				const parsed = new URL(raw.startsWith("http") ? raw : `https://example.com/?${raw.replace(/^[?#]/, "")}`);
+				raw =
+					parsed.searchParams.get("token") ||
+					new URLSearchParams(parsed.hash.replace(/^#/, "")).get("token") ||
+					raw;
 			}
 		} catch {
 			// ignore URL parse error and validate raw string directly
@@ -107,6 +110,11 @@ function AuthGate({ showAuthHelp }: { showAuthHelp?: boolean }) {
 		if (!isValidToken(raw)) {
 			toast.error("Invalid or expired Zuvy token. Please copy a fresh token from Zuvy.");
 			return;
+		}
+		try {
+			window.sessionStorage.removeItem("app:unauthorized:pending");
+		} catch {
+			// ignore
 		}
 		await persistAuthToken(raw);
 		window.location.reload();

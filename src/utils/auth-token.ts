@@ -148,6 +148,13 @@ const yieldTick = (ms = 50): Promise<void> => new Promise((resolve) => setTimeou
 export const persistAuthToken = async (token: string, maxAttempts = 3): Promise<boolean> => {
 	if (typeof window === "undefined") return false;
 
+	// Clear any stale "session expired" marker from a previous rejected token
+	try {
+		sessionStorage.removeItem("app:unauthorized:pending");
+	} catch {
+		// ignore
+	}
+
 	let storedSomewhere = false;
 
 	// 1. localStorage with retries + yield ticks (handles deferred-commit devices)

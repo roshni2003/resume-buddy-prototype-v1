@@ -22,22 +22,31 @@ export function UnauthorizedDialog() {
 			setIsOpen(true);
 		};
 
-		// 1) If an unauthorized happened before this component mounted, show it immediately.
+		// 1) If an unauthorized happened before this component mounted, show it immediately,
+		//    and clear the sticky flag so it doesn't keep re-opening across reloads.
 		try {
 			if (window.sessionStorage.getItem(UNAUTHORIZED_FLAG_KEY) === "1") {
+				window.sessionStorage.removeItem(UNAUTHORIZED_FLAG_KEY);
 				openUnauthorizedDialog();
 			}
 		} catch {
 			// ignore
 		}
 
-		// Note: we *don't* auto-open just because a token is syntactically invalid.
-		// We only open after the backend rejects a sent token (event/flag). Otherwise we'd show
-		// the modal even before any request happens.
+		const handleAuthChanged = () => {
+			try {
+				window.sessionStorage.removeItem(UNAUTHORIZED_FLAG_KEY);
+			} catch {
+				// ignore
+			}
+			setIsOpen(false);
+		};
 
 		window.addEventListener(UNAUTHORIZED_EVENT, openUnauthorizedDialog);
+		window.addEventListener("auth_changed", handleAuthChanged);
 		return () => {
 			window.removeEventListener(UNAUTHORIZED_EVENT, openUnauthorizedDialog);
+			window.removeEventListener("auth_changed", handleAuthChanged);
 		};
 	}, []);
 
@@ -50,11 +59,29 @@ export function UnauthorizedDialog() {
 		}
 		// Clear stored token so we don't keep sending a rejected token.
 		clearAuthToken();
+		const isLocalhost =
+			typeof window !== "undefined" &&
+			(window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
+		if (isLocalhost) {
+			window.location.reload();
+			return;
+		}
 		redirectToZuvyLogin();
 	};
 
+	const handleOpenChange = (open: boolean) => {
+		setIsOpen(open);
+		if (!open) {
+			try {
+				window.sessionStorage.removeItem(UNAUTHORIZED_FLAG_KEY);
+			} catch {
+				// ignore
+			}
+		}
+	};
+
 	return (
-		<AlertDialog open={isOpen} onOpenChange={setIsOpen}>
+		<AlertDialog open={isOpen} onOpenChange={handleOpenChange}>
 			<AlertDialogContent>
 				<AlertDialogHeader>
 					<AlertDialogTitle>Session Expired</AlertDialogTitle>
