@@ -30,6 +30,8 @@ import { zodValidator } from "@tanstack/zod-adapter";
 import z from "zod";
 import { defaultResumeData } from "@/schema/resume/data";
 import { api } from "@/utils/api";
+import { localResumeStore } from "@/utils/local-resumes";
+import { mixpanelService } from "@/utils/mixpanel";
 import { slugify } from "@/utils/string";
 import { cn } from "@/utils/style";
 import {
@@ -416,6 +418,17 @@ export function ManualBuilderRoute() {
 			}
 		}
 
+		const stepNames: Record<number, string> = {
+			1: "contact",
+			2: "education",
+			3: "skills",
+			4: "experience",
+		};
+		mixpanelService.track("Manual Builder Step Completed", {
+			step,
+			step_name: stepNames[step] || "unknown",
+		});
+
 		if (step < 4) {
 			setStep(step + 1);
 		} else {
@@ -536,6 +549,10 @@ export function ManualBuilderRoute() {
 			}
 			localStorage.removeItem("resume_buddy_manual_draft");
 			setSavedToLibrary(true);
+			mixpanelService.track("Manual Resume Saved", {
+				resume_id: createdResumeId || undefined,
+				template: selectedTemplate,
+			});
 			toast.success("Resume saved successfully! You can export or continue tweaking right here.");
 		} catch (err: any) {
 			toast.error("Failed to save resume: " + (err.message || "Unknown error"));
@@ -1064,6 +1081,12 @@ export function ManualBuilderRoute() {
 												}
 
 												window.print();
+												mixpanelService.track("Resume Downloaded", {
+													format: "pdf",
+													template: selectedTemplate,
+													resume_id: resumeIdToPrint || undefined,
+													source: "manual_builder",
+												});
 												toast.success("Print dialog opened for your resume!");
 											} catch (err) {
 												console.error("PDF Export error:", err);

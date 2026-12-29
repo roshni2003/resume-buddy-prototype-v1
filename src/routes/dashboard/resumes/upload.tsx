@@ -24,6 +24,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { api } from "@/utils/api";
+import { mixpanelService } from "@/utils/mixpanel";
 import { slugify } from "@/utils/string";
 import { defaultResumeData } from "@/schema/resume/data";
 import { templates } from "@/dialogs/resume/template/data";
@@ -204,6 +205,10 @@ function UploadRouteComponent() {
 		setProgressPercent(15);
 		setProgressText("Reading document contents...");
 		setUploadError(null);
+		mixpanelService.track("Resume Upload Started", {
+			file_type: file.type || file.name.split(".").pop() || "unknown",
+			file_size_kb: Math.round(file.size / 1024),
+		});
 
 		try {
 			setProgressText("Uploading document to Zoe AI...");
@@ -391,11 +396,20 @@ function UploadRouteComponent() {
 			// Complete progress and navigate to confirmation screen
 			setProgressPercent(100);
 			setProgressText("Document read successfully!");
+			mixpanelService.track("Resume Upload Completed", {
+				entries_found: parsedEntries.length,
+				skills_found: skills.length,
+				success: true,
+			});
 
 			setTimeout(() => {
 				setUploadState("confirm_import");
 			}, 500);
 		} catch (e: any) {
+			mixpanelService.track("Resume Upload Failed", {
+				error_reason: e?.message || "unknown",
+				success: false,
+			});
 			setUploadError(e.message || "Failed to parse document. Please check the format and try again.");
 			setUploadState("idle");
 		}

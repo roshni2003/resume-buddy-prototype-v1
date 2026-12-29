@@ -48,6 +48,7 @@ import { zodValidator } from "@tanstack/zod-adapter";
 import { useState, useEffect, useRef } from "react";
 import z from "zod";
 import { localResumeStore } from "@/utils/local-resumes";
+import { mixpanelService } from "@/utils/mixpanel";
 import {
 	api,
 	type StoryInterviewConversationPayload,
@@ -1277,6 +1278,13 @@ export function GuidedStoryRoute() {
 				setSummaryProfileType(response.profile_type);
 			}
 
+			mixpanelService.track("Auto Summary Generated", {
+				resume_id: activeId,
+				profile_type: response?.profile_type || "unknown",
+				silent,
+				success: true,
+			});
+
 			if (!silent) {
 				toast.success("Summary generated from backend AI!", {
 					id: toastId,
@@ -1289,6 +1297,11 @@ export function GuidedStoryRoute() {
 			}
 		} catch (err: any) {
 			console.warn("Backend auto-summary generation failed:", err);
+			mixpanelService.track("Auto Summary Generated", {
+				silent,
+				success: false,
+				error: err?.message || "unknown",
+			});
 			if (!silent) {
 				toast.error(err?.message || "Failed to generate summary from backend AI.", { id: toastId });
 			}
@@ -1347,6 +1360,10 @@ export function GuidedStoryRoute() {
 		}
 
 		setIsRunningFinalReview(true);
+		mixpanelService.track("Final Review Triggered", {
+			resume_id: attemptKey,
+			source: "guided_story",
+		});
 		const toastId = toast.loading("AI is reviewing your resume...", {
 			description: "Looking for improvements in layout, spacing, and content.",
 		});
@@ -1406,12 +1423,28 @@ export function GuidedStoryRoute() {
 
 			setFinalReviewResult(normalized);
 			setShowFinalReviewDrawer(true);
+			mixpanelService.track("Final Review Completed", {
+				resume_id: activeId,
+				overall_score: normalized.overall_score,
+				final_verdict: normalized.final_verdict,
+				critical_count: normalized.critical.length,
+				important_count: normalized.important.length,
+				suggestions_count: normalized.suggestions.length,
+				success: true,
+				source: "guided_story",
+			});
 			toast.success("Final Review complete!", {
 				id: toastId,
 				description: `Overall Score: ${normalized.overall_score}/100`,
 			});
 		} catch (err: any) {
 			console.warn("Final Review API failed:", err);
+			mixpanelService.track("Final Review Completed", {
+				resume_id: attemptKey,
+				success: false,
+				error: err?.message || "unknown",
+				source: "guided_story",
+			});
 			toast.error(err?.message || "Final Review failed. Please try again.", { id: toastId });
 		} finally {
 			setIsRunningFinalReview(false);
@@ -1716,6 +1749,18 @@ export function GuidedStoryRoute() {
 		}
 
 		setOutlineEntries(currentEntries);
+
+		mixpanelService.track("Guided Story Started", {
+			target_role: targetRole || "",
+			has_jd: Boolean(jobDescription.trim()),
+			entry_mode: activeInputMode,
+		});
+		mixpanelService.track("Story Outline Generated", {
+			work_count: currentEntries.filter((e) => e.category === "work").length,
+			projects_count: currentEntries.filter((e) => e.category === "projects").length,
+			education_count: currentEntries.filter((e) => e.category === "education").length,
+			volunteer_count: currentEntries.filter((e) => e.category === "volunteer").length,
+		});
 
 		const workList = currentEntries.filter((e) => e.category === "work");
 		const projList = currentEntries.filter((e) => e.category === "projects");
@@ -2345,6 +2390,10 @@ export function GuidedStoryRoute() {
 		setExperienceInputText("");
 		const allQs = getFocusedQuestionsForExperience(activeEntry);
 		const currentIdx = activeExplorationQuestionIndex[activeEntry.id] || 0;
+		mixpanelService.track("Story Interview Question Skipped", {
+			category: activeEntry.category,
+			question_index: currentIdx,
+		});
 
 		if (currentIdx + 1 < allQs.length) {
 			// Skip ONLY the current question and advance to the next question for this experience
@@ -3320,6 +3369,11 @@ export function GuidedStoryRoute() {
 	// Template change handler with localStorage & store synchronization
 	const handleSelectTemplate = (templateName: string) => {
 		setSelectedTemplate(templateName);
+		mixpanelService.track("Template Changed", {
+			template: templateName,
+			resume_id: createdResumeId || undefined,
+			source: "guided_story",
+		});
 		try {
 			const savedDraft = localStorage.getItem("resume_buddy_guided_story_draft");
 			const parsedDraft = savedDraft ? JSON.parse(savedDraft) : {};
@@ -7038,6 +7092,12 @@ export function GuidedStoryRoute() {
 												// 3. Trigger clean resume PDF print
 												// First try triggering print on the active window which is now protected with @media print isolation
 												window.print();
+												mixpanelService.track("Resume Downloaded", {
+													format: "pdf",
+													template: selectedTemplate,
+													resume_id: targetResumeId || undefined,
+													source: "guided_story",
+												});
 												toast.success("Print dialog opened for your resume!");
 											} catch (err) {
 												console.error("PDF Export error:", err);

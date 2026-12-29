@@ -5,6 +5,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import type { FinalReviewResult } from "@/components/resume/store/resume";
 import { useResumeStore } from "@/components/resume/store/resume";
 import { useSectionStore } from "@/routes/builder/$resumeId/-store/section";
+import { mixpanelService } from "@/utils/mixpanel";
 import { cn } from "@/utils/style";
 
 type ReviewDrawerProps = {
@@ -152,7 +153,14 @@ function IssueRow({
 			{inferredSection && onGoToField && (
 				<button
 					type="button"
-					onClick={() => onGoToField(inferredSection, inferredTarget)}
+					onClick={() => {
+						mixpanelService.track("Review Suggestion Clicked", {
+							section: inferredSection,
+							target_field: inferredTarget || undefined,
+							tone,
+						});
+						onGoToField(inferredSection, inferredTarget);
+					}}
 					className={cn(
 						"inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-semibold text-[11px] transition",
 						styles.btn,

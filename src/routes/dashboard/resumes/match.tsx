@@ -16,6 +16,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/utils/api";
+import { mixpanelService } from "@/utils/mixpanel";
 import { useDialogStore } from "@/dialogs/store";
 import { templates } from "@/dialogs/resume/template/data";
 import type { Template } from "@/schema/templates";
@@ -126,6 +127,10 @@ function MatchToJobRouteComponent() {
 		setMatchError(null);
 		setJdMatchId(null);
 		setStep("loading");
+		mixpanelService.track("JD Match Started", {
+			source: selectedResumeId === "file_upload" ? "file_upload" : "existing_resume",
+			role: role || undefined,
+		});
 
 		try {
 			const fullJobDescription = `Role: ${role}\nCompany: ${company}\n\nJob Description:\n${jobDescription}`;
@@ -139,12 +144,26 @@ function MatchToJobRouteComponent() {
 				if (res.jd_match_id) {
 					setJdMatchId(res.jd_match_id);
 				}
+				mixpanelService.track("JD Match Completed", {
+					source: selectedResumeId === "file_upload" ? "file_upload" : "existing_resume",
+					match_score: res.jdMatch.match_score ?? undefined,
+					success: true,
+				});
 				setStep("report");
 			} else {
+				mixpanelService.track("JD Match Completed", {
+					source: selectedResumeId === "file_upload" ? "file_upload" : "existing_resume",
+					success: false,
+				});
 				setMatchError("Unable to complete job description match from the backend service.");
 				setStep("pick_resume");
 			}
 		} catch (e: any) {
+			mixpanelService.track("JD Match Completed", {
+				source: selectedResumeId === "file_upload" ? "file_upload" : "existing_resume",
+				success: false,
+				error: e?.message || "unknown",
+			});
 			setMatchError(e?.message || "Failed to run job description match. Please ensure the backend service is available.");
 			setStep("pick_resume");
 		}
@@ -338,6 +357,11 @@ function MatchToJobRouteComponent() {
 
 				syncResumeToGuidedStoryStorage(finalData, newResume.id, selectedTemplate);
 				await queryClient.invalidateQueries({ queryKey: ["resumes"] });
+				mixpanelService.track("Tailored Resume Created", {
+					template: selectedTemplate,
+					resume_id: newResume.id,
+					source: "onboarding_jd_match",
+				});
 				window.history.replaceState(null, "", "/dashboard/resumes");
 				navigate({ to: "/dashboard/resumes/guided-story" as any, search: { step: "plan", resumeId: newResume.id } as any });
 			} catch (e) {

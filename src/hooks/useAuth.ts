@@ -9,6 +9,7 @@ import {
 	safeDecodeJwtPayload,
 	setStoredUserProfile,
 } from "@/utils/auth-token";
+import { mixpanelService } from "@/utils/mixpanel";
 
 export interface User {
 	id: string;
@@ -34,12 +35,19 @@ export const useAuth = () => {
 				const payload = safeDecodeJwtPayload(storedToken) as any;
 
 				if (payload || profile) {
+					const userId = payload?.sub || "prototype_user";
+					const userEmail = profile?.email || payload?.email || "user@example.com";
+					const userName = profile?.name || payload?.name || profile?.email?.split("@")[0] || "User";
 					setUser({
-						id: payload?.sub || "prototype_user",
-						email: profile?.email || payload?.email || "user@example.com",
-						name: profile?.name || payload?.name || profile?.email?.split("@")[0] || "User",
+						id: userId,
+						email: userEmail,
+						name: userName,
 						role: payload?.role || "user",
 						rolesList: payload?.rolesList,
+					});
+					mixpanelService.identify(userId, {
+						email: userEmail,
+						user_metadata: { full_name: userName },
 					});
 					setIsLoading(false);
 					return;
